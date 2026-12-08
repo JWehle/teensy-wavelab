@@ -145,61 +145,6 @@ bool captureInputLevels(protocol::ChannelLevelBody levels[2]) {
   return ok;
 }
 
-// ----- Analog loopback -----
-// Each DAC output reaches an ADC pin through a level shifter:
-//   DAC out --10k-- ADC pin, 10k ADC pin->3.3V, 10k ADC pin->GND,
-// so V_adc = (V_dac + 3.3) / 3.
-
-constexpr uint8_t ANALOG_PINS[2] = {A0, A1};  // pin 14 = LROUT, pin 15 = ROUT
-constexpr float ADC_REFERENCE_VOLTS = 3.3f;
-constexpr float ADC_FULL_SCALE = 4095.0f;
-
-void captureAnalog(uint8_t pin, protocol::AnalogLevelBody &level) {
-  constexpr int SAMPLES = 4000;
-  constexpr uint32_t PERIOD_US = 100;  // 10 kHz sampling, 0.4 s capture
-  static uint16_t samples[SAMPLES];
-
-  delay(200);  // let the new test signal settle
-  uint32_t next = micros();
-  for (int i = 0; i < SAMPLES; ++i) {
-    while (static_cast<int32_t>(micros() - next) < 0) {
-    }
-    samples[i] = analogRead(pin);
-    next += PERIOD_US;
-  }
-
-  double sum = 0;
-  for (uint16_t sample : samples) {
-    sum += sample;
-  }
-  const float mean = sum / SAMPLES;
-  double sumSquares = 0;
-  for (uint16_t sample : samples) {
-    const float deviation = sample - mean;
-    sumSquares += deviation * deviation;
-  }
-  const float acRmsCounts = sqrtf(sumSquares / SAMPLES);
-
-  // Rising crossings of the mean, with hysteresis against ADC noise.
-  const float hysteresis = max(8.0f, acRmsCounts * 0.3f);
-  bool high = samples[0] > mean;
-  uint32_t rising = 0;
-  for (int i = 1; i < SAMPLES; ++i) {
-    if (!high && samples[i] > mean + hysteresis) {
-      high = true;
-      ++rising;
-    } else if (high && samples[i] < mean - hysteresis) {
-      high = false;
-    }
-  }
-
-  constexpr float VOLTS_PER_COUNT = ADC_REFERENCE_VOLTS / ADC_FULL_SCALE;
-  level.adcVolts = mean * VOLTS_PER_COUNT;
-  level.dcVolts = 3.0f * level.adcVolts - ADC_REFERENCE_VOLTS;
-  level.acRmsVolts = 3.0f * acRmsCounts * VOLTS_PER_COUNT;
-  level.frequency = rising / (SAMPLES * PERIOD_US * 1e-6f);
-}
-
 // ----- MIDI edge timing -----
 
 constexpr uint8_t MIDI_RX_PIN = 0;
@@ -327,34 +272,6 @@ protocol::Status runLoopbackTest() {
     return protocol::Status::Failed;  // no I2S input data at all
   }
   protocol::sendBody(protocol::Event::LoopbackResult, result);
-  return protocol::Status::Ok;
-}
-
-protocol::Status runAnalogTest() {
-  if (!audioIsFree()) {
-    return protocol::Status::Busy;
-  }
-  announceTest(protocol::Command::AnalogTest, 3600);
-  analogReadResolution(12);
-  analogReadAveraging(4);
-  protocol::AnalogTestResultBody result = {};
-  const float sines[3][3] = {
-      {0.0f, 0.0f, 0.0f},     // silence
-      {1.0f, 0.0f, 440.0f},   // left only
-      {0.0f, 1.0f, 1000.0f},  // right only
-  };
-  for (int phase = 0; phase < 3; ++phase) {
-    if (phase == 0) {
-      stopTestSine();
-    } else {
-      setTestSine(sines[phase][0], sines[phase][1], sines[phase][2]);
-    }
-    for (int ch = 0; ch < 2; ++ch) {
-      captureAnalog(ANALOG_PINS[ch], result.levels[phase][ch]);
-    }
-  }
-  stopTestSine();
-  protocol::sendBody(protocol::Event::AnalogTestResult, result);
   return protocol::Status::Ok;
 }
 

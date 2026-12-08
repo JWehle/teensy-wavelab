@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import serial
 from serial.tools import list_ports
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 NAME_LENGTH = 40  # recording file names, NUL-padded
 TEENSY_USB_VID = 0x16C0
 
@@ -90,7 +90,6 @@ class Cmd(IntEnum):
     DELETE_RECORDING = 0x25
     DAC_TEST = 0x30
     LOOPBACK_TEST = 0x31
-    ANALOG_TEST = 0x32
     MIDI_PROBE = 0x33
     MIDI_RAW = 0x34
 
@@ -113,7 +112,6 @@ class Evt(IntEnum):
     TEST_STARTED = 0x8F
     DAC_TEST_RESULT = 0x90
     LOOPBACK_RESULT = 0x91
-    ANALOG_TEST_RESULT = 0x92
     MIDI_PROBE_RESULT = 0x93
     MIDI_RAW_DATA = 0x94
     MIDI_RAW_END = 0x95
@@ -150,6 +148,8 @@ class Shape(IntEnum):
     TRAPEZIUM = 8
     SINE_POWER = 9
     RECORDING = 10  # a recording from the SD card, as one period
+    MICROPHONE = 11  # live microphone
+    ANALOG_IN = 12  # live signal on A0
 
 
 class Section(IntEnum):
@@ -202,11 +202,11 @@ EVENT_FORMATS: Dict[Evt, Tuple[str, Tuple[str, ...]]] = {
     Evt.PONG: ("<IIBIBB", ("protocol_version", "uptime_ms", "power_sensor_found",
                            "sample_rate", "sd_card_present", "voice_count")),
     Evt.ACK: ("<BB", ("command", "status")),
-    Evt.TELEMETRY: ("<IBffffHHBIIIffBB", (
+    Evt.TELEMETRY: ("<IBffffHHBIIIffBBf", (
         "uptime_ms", "power_valid", "bus_volts", "current_ma", "audio_cpu",
         "audio_cpu_max", "audio_memory", "audio_memory_max", "audio_mode",
         "recorded_samples", "playback_position", "target_samples",
-        "mic_peak", "mic_rms", "voices_sounding", "voices_held")),
+        "mic_peak", "mic_rms", "voices_sounding", "voices_held", "analog_peak")),
     Evt.MIDI_MESSAGE: ("<BBB", ("status", "data1", "data2")),
     Evt.RECORDING_DONE: (f"<BIHfhhI{NAME_LENGTH}s", (
         "result", "samples", "peak", "rms", "minimum", "maximum", "dropped_blocks", "name")),
@@ -221,9 +221,6 @@ EVENT_FORMATS: Dict[Evt, Tuple[str, Tuple[str, ...]]] = {
                                        ("silence", "signal", "after") for stat in _STATS)),
     Evt.LOOPBACK_RESULT: ("<12f", tuple(f"p{p}_{ch}_{q}" for p in range(3)
                                         for ch in ("left", "right") for q in ("rms", "hz"))),
-    Evt.ANALOG_TEST_RESULT: ("<24f", tuple(f"p{p}_{ch}_{q}" for p in range(3)
-                                           for ch in ("left", "right")
-                                           for q in ("adc_v", "dc_v", "ac_rms_v", "hz"))),
     Evt.MIDI_PROBE_RESULT: ("<II10Iffff", ("edges", "glitches") +
                             tuple(f"bits_{b}" for b in range(1, 11)) +
                             ("shortest_low_us", "shortest_high_us",
@@ -441,48 +438,6 @@ def judge_loopback(r: Dict[str, float]) -> Verdict:
     if r["p1_left_rms"] < absent and r["p2_right_rms"] < absent:
         lines.append("No signal at all: is the jumper from pin 7 to pin 8 in place "
                      "(and the mic disconnected)?")
-    return Verdict(left_ok and right_ok, lines)
-
-
-def judge_analog(r: Dict[str, float]) -> Verdict:
-    expected = TEST_SINE_AMPLITUDE * DAC_FULL_SCALE_RMS_VOLTS
-    lines = []
-    for p, name in enumerate(("silence", "440 Hz on LEFT", "1 kHz on RIGHT")):
-        for ch, pin in (("left", "LROUT"), ("right", "ROUT ")):
-            hz = f", ~{r[f'p{p}_{ch}_hz']:.0f} Hz" if r[f"p{p}_{ch}_ac_rms_v"] > 0.05 else ""
-            lines.append(f"{name:15s} {pin}  adc {r[f'p{p}_{ch}_adc_v']:.3f} V | DAC DC "
-                         f"{r[f'p{p}_{ch}_dc_v']:+.2f} V, AC {r[f'p{p}_{ch}_ac_rms_v']:.3f} Vrms{hz}")
-    lines.append("")
-
-    def channel(ch: str, own: int, other: int, hz: float) -> bool:
-        label = "left  (LROUT)" if ch == "left" else "right (ROUT) "
-        silent_adc = r[f"p0_{ch}_adc_v"]
-        level = r[f"p{own}_{ch}_ac_rms_v"]
-        if 1.5 < silent_adc < 1.8 and level < 0.05:
-            lines.append(f"FAIL  {label}: reads 1.65 V - DAC output not reaching the resistor network")
-            return False
-        if abs(r[f"p0_{ch}_dc_v"]) > 0.3:
-            lines.append(f"FAIL  {label}: DC {r[f'p0_{ch}_dc_v']:+.2f} V in silence (expected ~0 V)")
-            return False
-        if not 0.75 * expected <= level <= 1.25 * expected:
-            lines.append(f"FAIL  {label}: level {level:.3f} Vrms, expected ~{expected:.2f}")
-            return False
-        if abs(r[f"p{own}_{ch}_hz"] - hz) > 0.05 * hz:
-            lines.append(f"FAIL  {label}: {r[f'p{own}_{ch}_hz']:.0f} Hz, expected {hz:.0f}")
-            return False
-        # Crosstalk = level while the other channel plays, above this pin's
-        # own noise floor in silence.
-        leak = r[f"p{other}_{ch}_ac_rms_v"]
-        floor = r[f"p0_{ch}_ac_rms_v"]
-        if leak > max(0.08, 2.0 * floor):
-            lines.append(f"FAIL  {label}: other channel leaks in ({leak:.3f} Vrms, "
-                         f"noise floor {floor:.3f})")
-            return False
-        lines.append(f"PASS  {label}")
-        return True
-
-    left_ok = channel("left", 1, 2, 440.0)
-    right_ok = channel("right", 2, 1, 1000.0)
     return Verdict(left_ok and right_ok, lines)
 
 

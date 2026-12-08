@@ -13,6 +13,10 @@ follow key velocity (the value is then the maximum, reached at velocity 127).
 The Recording type plays a recording from the SD card (at most 1 s) as one
 period of the waveform: at a frequency of 1 / its length it plays at its own
 speed and pitch.
+
+The Microphone and Analog in types pass a live input straight through, with
+Amplitude/Index as the level at the input's full scale (mic: 1/8 of its
+maximum; A0: +-3.3 V at the input network). The preview shows them as silence.
 """
 
 from __future__ import annotations
@@ -34,7 +38,8 @@ FM_RANGE_OCTAVES = 2.0
 MIN_VELOCITY_GAIN = 0.1
 
 SHAPE_NAMES = ["DC", "Sine", "Square", "Triangle", "RampUp", "RampDown", "Noise",
-               "Pulse", "Trapezium", "SinePower", "Recording"]
+               "Pulse", "Trapezium", "SinePower", "Recording", "Microphone", "Analog in (A0)"]
+LIVE_SHAPES = (tp.Shape.MICROPHONE, tp.Shape.ANALOG_IN)
 SECTION_TITLES = ["Carrier", "FM", "AM"]
 
 # Firmware limits per section: (level max, offset min, offset max).
@@ -148,6 +153,8 @@ def shape_wave(shape: int, phase: np.ndarray, symmetry: float,
                recording: Optional[np.ndarray] = None) -> np.ndarray:
     """One shape evaluated at phase (in cycles), range -1..1, as the firmware plays it."""
     x = np.mod(phase, 1.0)
+    if shape in LIVE_SHAPES:
+        return np.zeros_like(x)  # live input: unknown in advance
     if shape == tp.Shape.RECORDING:
         if recording is None or len(recording) < 2:
             return np.zeros_like(x)
@@ -251,8 +258,15 @@ def shape_icon(shape: int) -> QIcon:
     x = np.linspace(0, 1.5, 60)
     icon_recording = (np.sin(np.linspace(0, 9 * np.pi, 64)) * np.hanning(64) * 30000
                       * (1 + 0.4 * np.sin(np.linspace(0, 40, 64))))
-    y = shape_wave(shape, x, 0.5 if shape != tp.Shape.PULSE else 0.25,
-                   np.random.default_rng(3), icon_recording / 1.4)
+    if shape in LIVE_SHAPES:  # a wandering, noisy line
+        rng = np.random.default_rng(5 + shape)
+        y = np.convolve(rng.normal(0, 1, len(x)), np.ones(5) / 2.2, "same")
+        y = np.clip(y, -1, 1)
+        if shape == tp.Shape.ANALOG_IN:
+            y = 0.6 * np.sin(2 * np.pi * x * 2) + 0.35 * y
+    else:
+        y = shape_wave(shape, x, 0.5 if shape != tp.Shape.PULSE else 0.25,
+                       np.random.default_rng(3), icon_recording / 1.4)
     if shape == tp.Shape.DC:
         y = y * 0.5
     painter.drawPolyline(QPolygonF([QPointF(2 + xi / 1.5 * (width - 4),
@@ -325,6 +339,10 @@ class ModulationTable(QWidget):
             shapes = QComboBox()
             for index, name in enumerate(SHAPE_NAMES):
                 shapes.addItem(shape_icon(index), name)
+            shapes.setToolTip("Microphone and Analog in (A0) pass the live input through. A "
+                              "live carrier can't be frequency modulated. With the microphone "
+                              "as the carrier, keep the speaker low or use headphones: each "
+                              "held key adds another copy of the mic, which feeds back.")
             shapes.currentIndexChanged.connect(lambda i, c=col: self._choose_shape(c, i))
             self.shape_boxes.append(shapes)
 
@@ -568,6 +586,7 @@ class ModulationTable(QWidget):
             # frequency, period, or symmetry.
             is_dc = v["shape"] == tp.Shape.DC
             is_recording = v["shape"] == tp.Shape.RECORDING
+            is_live = v["shape"] in LIVE_SHAPES
             for widget in widgets[1:]:
                 widget.setEnabled(bool(v["enabled"]))
             self.recording_boxes[col].setEnabled(bool(v["enabled"]) and is_recording)
@@ -581,6 +600,10 @@ class ModulationTable(QWidget):
                 self.phase_spins[col].setEnabled(False)
             if col != 0 and is_dc:
                 self.phase_spins[col].setEnabled(False)
+            if is_live:  # a live input has no frequency, shape, or phase
+                for widget in (self.frequency_boxes[col], self.period_edits[col],
+                               self.symmetry_spins[col], self.phase_spins[col]):
+                    widget.setEnabled(False)
 
     def apply(self, sections: List[Dict]) -> None:
         """Takes the board's settings, unless the user has an edit pending."""

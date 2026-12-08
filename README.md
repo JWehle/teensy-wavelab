@@ -130,6 +130,15 @@ the MIDI timing probe (Diagnostics tab) to check.
   *Recording speed* to hear it as recorded, or *MIDI × … (recording speed at
   C4)* to play it like a sampler, at its own pitch on C4 and transposed on
   other keys. It loops while the key is held.
+- **Microphone** and **Analog in (A0)** are live types: the column passes
+  that input straight through instead of an oscillator. As the carrier, each
+  key you hold plays the live signal at its velocity (frequency doesn't
+  apply, and a live carrier can't be frequency modulated). As FM, the live
+  signal bends the carrier's pitch; as AM, it shapes the carrier's loudness.
+  Amplitude/Index is the output at the input's full scale: ±3.3 V on A0, or
+  1/8 of the mic's maximum (the mic is boosted 8×). With the microphone as
+  the carrier, keep the speaker quiet or use headphones: every held key adds
+  another copy of the mic signal, which feeds back easily.
 - Any frequency can follow the MIDI note (times a ratio, such as ×2 for an
   octave up), and any amplitude or index can follow key velocity (squared
   curve, so soft playing stays audible).
@@ -168,7 +177,7 @@ connects automatically when it finds one Teensy.
 | Synth | Carrier/FM/AM modulation table with a live output preview, attack and release; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; a live MIDI monitor |
 | Recorder | Record to the SD card for a set length or until Stop; list of recordings on the card (play on the board, download and plot, save WAV to the PC, delete); mic peak/RMS meters; waveform and spectrum plots |
 | Power | Live INA226 bus voltage, current, and power; 30 s history plots; CSV export |
-| Diagnostics | DAC current test, analog loopback, digital loopback, MIDI timing probe, MIDI raw bytes, each with a PASS/FAIL verdict |
+| Diagnostics | DAC current test, digital loopback, MIDI timing probe, MIDI raw bytes, each with a PASS/FAIL verdict |
 
 The serial monitor no longer shows readable text: the board speaks only the
 binary protocol in [PROTOCOL.md](PROTOCOL.md). Scripts can use
@@ -185,19 +194,23 @@ If the GUI uploader reports `Teensy Loader could not find the file firmware`,
 set `upload_protocol = teensy-cli` in the `[env:teensy41]` section of
 `platformio.ini`. This avoids the GUI uploader's firmware-file lookup issue.
 
-## Analog loopback network (for the analog loopback test)
+## Analog input (A0)
 
-The DAC outputs swing about ±3 V around ground, but Teensy analog pins accept
-only 0 to 3.3 V. Build this network once per channel with three 10 kΩ
-resistors:
+The **Analog in (A0)** waveform type plays whatever signal arrives at A0
+(pin 14), sampled continuously at 44.1 kHz (4× oversampled, filtered, DC
+removed). Teensy analog pins accept only 0 to 3.3 V, so the signal goes
+through this network of three 10 kΩ resistors (the old left-channel loopback
+network, with its input moved off the DAC):
 
 ```
-DAC LROUT ──10k──┬── Teensy A0 (pin 14)      DAC ROUT ──10k──┬── Teensy A1 (pin 15)
-                 ├──10k── Teensy 3V                          ├──10k── Teensy 3V
-                 └──10k── Teensy G                           └──10k── Teensy G
+signal in ──10k──┬── Teensy A0 (pin 14)
+                 ├──10k── Teensy 3V
+                 └──10k── Teensy G
+signal ground ────────── Teensy G
 ```
 
-The ADC then reads `(V_dac + 3.3) / 3`: 1.10 V when the DAC output is at
-0 V, 0.1 to 2.1 V for a full-scale signal, and 1.65 V if the DAC output wire
-is open. The network loads the DAC with about 15 kΩ, which it drives easily.
-Never connect a DAC output straight to an analog pin.
+The pin sees `(V_in + 3.3) / 3`, so inputs from −3.3 V to +3.3 V fit; that
+range is full scale in the synth. The input impedance is about 15 kΩ: fine
+for a function generator, line output, or another synth. Remove the A1
+network: nothing uses it any more. Never connect a signal straight to an
+analog pin. The Recorder tab's **A0 peak** meter shows the input level.

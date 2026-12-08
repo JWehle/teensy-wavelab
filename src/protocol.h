@@ -9,7 +9,7 @@
 
 namespace protocol {
 
-constexpr uint32_t VERSION = 4;
+constexpr uint32_t VERSION = 5;
 
 // Recording file names (no folder), NUL-padded.
 constexpr size_t NAME_LENGTH = 40;
@@ -33,7 +33,7 @@ enum class Command : uint8_t {
   DeleteRecording = 0x25,
   DacTest = 0x30,
   LoopbackTest = 0x31,
-  AnalogTest = 0x32,
+  // 0x32 was AnalogTest (removed in version 5)
   MidiProbe = 0x33,
   MidiRaw = 0x34,
 };
@@ -56,7 +56,7 @@ enum class Event : uint8_t {
   TestStarted = 0x8F,
   DacTestResult = 0x90,
   LoopbackResult = 0x91,
-  AnalogTestResult = 0x92,
+  // 0x92 was AnalogTestResult (removed in version 5)
   MidiProbeResult = 0x93,
   MidiRawData = 0x94,
   MidiRawEnd = 0x95,
@@ -84,7 +84,8 @@ struct __attribute__((packed)) ModSectionWire {
   uint8_t enabled;
   uint8_t shape;            // 0 DC, 1 sine, 2 square, 3 triangle, 4 ramp up,
                             // 5 ramp down, 6 noise, 7 pulse, 8 trapezium,
-                            // 9 sine power, 10 recording (load one first)
+                            // 9 sine power, 10 recording (load one first),
+                            // 11 microphone, 12 analog input (A0)
   uint8_t frequencyFromMidi;
   float frequency;          // Hz, or ratio of the MIDI note pitch
   uint8_t levelFromVelocity;
@@ -164,6 +165,7 @@ struct __attribute__((packed)) TelemetryBody {
   float micRms;
   uint8_t voicesSounding;  // bitmask
   uint8_t voicesHeld;      // bitmask
+  float analogPeak;        // A0 input, 0..1 since the last telemetry packet
 };
 
 struct __attribute__((packed)) MidiMessageBody {
@@ -251,16 +253,6 @@ struct __attribute__((packed)) ChannelLevelBody {
 // phases: 0 silence, 1 sine on left, 2 sine on right; channels: 0 left, 1 right
 struct __attribute__((packed)) LoopbackResultBody {
   ChannelLevelBody levels[3][2];
-};
-
-struct __attribute__((packed)) AnalogLevelBody {
-  float adcVolts;
-  float dcVolts;
-  float acRmsVolts;
-  float frequency;
-};
-struct __attribute__((packed)) AnalogTestResultBody {
-  AnalogLevelBody levels[3][2];
 };
 
 struct __attribute__((packed)) MidiProbeResultBody {

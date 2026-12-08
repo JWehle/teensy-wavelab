@@ -1,6 +1,8 @@
 // Every Teensy Audio Library object and connection lives in audio_system.cpp,
 // so they are constructed in one well-defined order.
 //
+//   live inputs: mic (I2S left) -> micBoost, A0 (ADC2) -> analogLevel; either
+//                can feed a voice's live carrier, FM, or AM stage
 //   per voice: FM modulator -> carrier (freq input), carrierShape -> carrier
 //              (shape input), carrier x AM modulator -> envelope
 //   voices[0..7] -> voice mixers ----+
@@ -108,6 +110,32 @@ class AudioSynthSample : public AudioStream {
   volatile float octaves_ = 1.0f;
 };
 
+// Passes a live input through with a gain and offset, standing in for an
+// oscillator. Transmits nothing at amplitude 0.
+class AudioLiveGain : public AudioStream {
+ public:
+  AudioLiveGain() : AudioStream(1, inputQueue_) {}
+  void amplitude(float level) { magnitude_ = constrain(level, -1.0f, 1.0f); }
+  void offset(float level) { offset_ = constrain(level, -1.0f, 1.0f) * 32767.0f; }
+  void update() override;
+
+ private:
+  audio_block_t *inputQueue_[1];
+  volatile float magnitude_ = 0.0f;
+  volatile float offset_ = 0.0f;
+};
+
+// Live input levels: the mic is boosted because it records quietly; the
+// analog input is scaled so +-3.3 V at the A0 network's input is full scale.
+constexpr float MIC_GAIN = 8.0f;
+// AudioInputAnalog gives 0.725 of full scale for +-3.3 V at the network
+// input (+-1.1 V at the pin, 12-bit ADC, FIR passband gain 17.4 / 2^15).
+constexpr float ANALOG_GAIN = 1.38f;
+
+extern AudioInputAnalog analogInput;
+extern AudioAmplifier micBoost;
+extern AudioAmplifier analogLevel;
+extern AudioAnalyzePeak analogPeak;
 extern AudioSynthWaveformDc carrierShape;  // symmetry for every carrier
 extern AudioSynthWaveform voiceFm[VOICE_COUNT];
 extern AudioSynthWaveform voiceAm[VOICE_COUNT];
@@ -122,6 +150,14 @@ extern AudioSynthSample amSamples[VOICE_COUNT];
 extern AudioConnection fmToCarrier[VOICE_COUNT];
 extern AudioConnection carrierToMultiply[VOICE_COUNT];
 extern AudioConnection amToMultiply[VOICE_COUNT];
+// Live stages for the Microphone and Analog types, and their input wiring
+// (rewired by the synth to micBoost or analogLevel).
+extern AudioLiveGain liveCarriers[VOICE_COUNT];
+extern AudioLiveGain liveFms[VOICE_COUNT];
+extern AudioLiveGain liveAms[VOICE_COUNT];
+extern AudioConnection liveCarrierInputs[VOICE_COUNT];
+extern AudioConnection liveFmInputs[VOICE_COUNT];
+extern AudioConnection liveAmInputs[VOICE_COUNT];
 extern AudioEffectEnvelope voiceEnvelopes[VOICE_COUNT];
 extern AudioMixer4 voiceMixerAll;
 extern AudioPlayRing sdPlayback;

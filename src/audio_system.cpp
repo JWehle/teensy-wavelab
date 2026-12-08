@@ -81,6 +81,34 @@ void AudioSynthSample::update() {
   }
 }
 
+void AudioLiveGain::update() {
+  audio_block_t *input = receiveReadOnly(0);
+  const float magnitude = magnitude_;
+  if (magnitude == 0.0f) {
+    if (input) {
+      release(input);
+    }
+    return;
+  }
+  audio_block_t *block = allocate();
+  if (block == nullptr) {
+    if (input) {
+      release(input);
+    }
+    return;
+  }
+  const float offset = offset_;
+  for (int i = 0; i < AUDIO_BLOCK_SAMPLES; ++i) {
+    const float value = (input ? input->data[i] * magnitude : 0.0f) + offset;
+    block->data[i] = static_cast<int16_t>(constrain(value, -32767.0f, 32767.0f));
+  }
+  transmit(block);
+  release(block);
+  if (input) {
+    release(input);
+  }
+}
+
 void AudioCaptureRing::start(AudioRingBuffer *ring, uint32_t limit) {
   AudioNoInterrupts();
   ring_ = ring;
@@ -150,6 +178,11 @@ void AudioPlayRing::update() {
 }
 
 // Sources first, so each update cycle processes them before the mixers.
+AudioInputI2S microphoneInput;
+AudioInputAnalog analogInput(A0);  // pin 14
+AudioAmplifier micBoost;
+AudioAmplifier analogLevel;
+AudioAnalyzePeak analogPeak;
 AudioSynthWaveformDc carrierShape;
 AudioSynthWaveform voiceFm[VOICE_COUNT];
 AudioSynthSample fmSamples[VOICE_COUNT];
@@ -157,6 +190,9 @@ AudioSynthWaveform voiceAm[VOICE_COUNT];
 AudioSynthSample amSamples[VOICE_COUNT];
 AudioSynthWaveformModulated voiceCarriers[VOICE_COUNT];
 AudioSynthSample carrierSamples[VOICE_COUNT];
+AudioLiveGain liveCarriers[VOICE_COUNT];
+AudioLiveGain liveFms[VOICE_COUNT];
+AudioLiveGain liveAms[VOICE_COUNT];
 AudioEffectMultiply voiceAmMultiply[VOICE_COUNT];
 AudioEffectEnvelope voiceEnvelopes[VOICE_COUNT];
 AudioMixer4 voiceMixerLow;   // voices 0-3
@@ -164,7 +200,6 @@ AudioMixer4 voiceMixerHigh;  // voices 4-7
 AudioMixer4 voiceMixerAll;
 AudioPlayRing sdPlayback;
 AudioSynthWaveformSine testSine;
-AudioInputI2S microphoneInput;
 AudioCaptureRing sdCapture;
 AudioRecordQueue microphoneRecordQueue;
 AudioRecordQueue loopbackRightQueue;
@@ -180,6 +215,12 @@ AudioConnection shapeToCarrier[VOICE_COUNT];
 AudioConnection carrierToMultiply[VOICE_COUNT];
 AudioConnection amToMultiply[VOICE_COUNT];
 AudioConnection multiplyToEnvelope[VOICE_COUNT];
+AudioConnection liveCarrierInputs[VOICE_COUNT];
+AudioConnection liveFmInputs[VOICE_COUNT];
+AudioConnection liveAmInputs[VOICE_COUNT];
+AudioConnection micToBoost(microphoneInput, 0, micBoost, 0);
+AudioConnection analogToLevel(analogInput, 0, analogLevel, 0);
+AudioConnection analogToPeak(analogLevel, 0, analogPeak, 0);
 AudioConnection envToMix0(voiceEnvelopes[0], 0, voiceMixerLow, 0);
 AudioConnection envToMix1(voiceEnvelopes[1], 0, voiceMixerLow, 1);
 AudioConnection envToMix2(voiceEnvelopes[2], 0, voiceMixerLow, 2);
@@ -216,7 +257,12 @@ void audioSetup() {
     carrierToMultiply[i].connect(voiceCarriers[i], 0, voiceAmMultiply[i], 0);
     amToMultiply[i].connect(voiceAm[i], 0, voiceAmMultiply[i], 1);
     multiplyToEnvelope[i].connect(voiceAmMultiply[i], 0, voiceEnvelopes[i], 0);
+    liveCarrierInputs[i].connect(micBoost, 0, liveCarriers[i], 0);
+    liveFmInputs[i].connect(micBoost, 0, liveFms[i], 0);
+    liveAmInputs[i].connect(micBoost, 0, liveAms[i], 0);
   }
+  micBoost.gain(MIC_GAIN);
+  analogLevel.gain(ANALOG_GAIN);
   for (int i = 0; i < 4; ++i) {
     voiceMixerLow.gain(i, 1.0f);
     voiceMixerHigh.gain(i, 1.0f);

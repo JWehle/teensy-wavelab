@@ -17,6 +17,7 @@ uint16_t telemetryPeriodMs = 0;
 uint32_t lastTelemetryAt = 0;
 float micPeak = 0.0f;
 float micRms = 0.0f;
+float analogInputPeak = 0.0f;
 
 protocol::ModSectionWire toWire(const ModSection &s) {
   return {s.enabled,   static_cast<uint8_t>(s.shape), s.frequencyFromMidi, s.frequency,
@@ -109,14 +110,19 @@ void sendTelemetry() {
   body.micRms = micRms;
   body.voicesSounding = sounding;
   body.voicesHeld = held;
+  body.analogPeak = analogInputPeak;
   protocol::sendBody(protocol::Event::Telemetry, body);
   micPeak = 0.0f;
+  analogInputPeak = 0.0f;
 }
 
 // Keeps the loudest mic reading between telemetry packets.
 void serviceMicMeters() {
   if (microphonePeak.available()) {
     micPeak = max(micPeak, microphonePeak.read());
+  }
+  if (analogPeak.available()) {
+    analogInputPeak = max(analogInputPeak, analogPeak.read());
   }
   if (microphoneRms.available()) {
     micRms = microphoneRms.read();
@@ -264,8 +270,6 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       return runDacTest();
     case Command::LoopbackTest:
       return runLoopbackTest();
-    case Command::AnalogTest:
-      return runAnalogTest();
     case Command::MidiProbe:
       return runMidiProbe();
     case Command::MidiRaw:

@@ -51,40 +51,82 @@ int16_t constantTable[TABLE_SIZE];
 DMAMEM int16_t sectionSamples[SECTION_COUNT][MAX_RECORDING_SAMPLES];
 AudioSynthSample *const samplers[SECTION_COUNT] = {carrierSamples, fmSamples, amSamples};
 
-// Which columns currently play through their recording oscillator.
+// What each column plays through: its oscillator, its recording, or a live
+// input.
+enum class Source : uint8_t { Oscillator, Recording, Microphone, Analog };
+
 struct Routing {
-  bool carrier, fm, am;
+  Source carrier, fm, am;
   bool operator==(const Routing &o) const {
     return carrier == o.carrier && fm == o.fm && am == o.am;
   }
 };
-Routing routing = {false, false, false};
+Routing routing = {Source::Oscillator, Source::Oscillator, Source::Oscillator};
 
-bool usesRecording(uint8_t section) {
-  return settings.sections[section].shape == Shape::Recording &&
-         settings.recordingSamples[section] >= 2;
+Source sourceOf(uint8_t section, bool active) {
+  if (!active) {
+    return Source::Oscillator;
+  }
+  switch (settings.sections[section].shape) {
+    case Shape::Recording:
+      return settings.recordingSamples[section] >= 2 ? Source::Recording : Source::Oscillator;
+    case Shape::Microphone:
+      return Source::Microphone;
+    case Shape::AnalogIn:
+      return Source::Analog;
+    default:
+      return Source::Oscillator;
+  }
 }
 
-// Connects each voice's carrier, FM, and AM paths to either the regular
-// oscillator or the recording oscillator.
+bool isLive(Source source) {
+  return source == Source::Microphone || source == Source::Analog;
+}
+
+AudioStream &liveInput(Source source) {
+  return source == Source::Analog ? static_cast<AudioStream &>(analogLevel) : micBoost;
+}
+
+AudioStream &pick(Source source, AudioStream &oscillator, AudioStream &recording,
+                  AudioStream &live) {
+  return source == Source::Recording ? recording : isLive(source) ? live : oscillator;
+}
+
+void reconnect(AudioConnection &connection, AudioStream &from, AudioStream &to, uint8_t input) {
+  connection.disconnect();
+  connection.connect(from, 0, to, input);
+}
+
+// Connects each voice's carrier, FM, and AM paths to the oscillator,
+// recording, or live stage each column uses.
 void applyRouting() {
-  const Routing wanted = {usesRecording(0), settings.sections[1].enabled && usesRecording(1),
-                          settings.sections[2].enabled && usesRecording(2)};
+  const Routing wanted = {sourceOf(0, true), sourceOf(1, settings.sections[1].enabled),
+                          sourceOf(2, settings.sections[2].enabled)};
   if (wanted == routing) {
     return;
   }
   routing = wanted;
   for (int i = 0; i < VOICE_COUNT; ++i) {
-    AudioStream &fmSource = wanted.fm ? static_cast<AudioStream &>(fmSamples[i]) : voiceFm[i];
-    AudioStream &carrier =
-        wanted.carrier ? static_cast<AudioStream &>(carrierSamples[i]) : voiceCarriers[i];
-    AudioStream &amSource = wanted.am ? static_cast<AudioStream &>(amSamples[i]) : voiceAm[i];
-    fmToCarrier[i].disconnect();
-    fmToCarrier[i].connect(fmSource, 0, carrier, 0);
-    carrierToMultiply[i].disconnect();
-    carrierToMultiply[i].connect(carrier, 0, voiceAmMultiply[i], 0);
-    amToMultiply[i].disconnect();
-    amToMultiply[i].connect(amSource, 0, voiceAmMultiply[i], 1);
+    AudioStream &carrier = pick(wanted.carrier, voiceCarriers[i], carrierSamples[i],
+                                liveCarriers[i]);
+    // A live carrier can't be frequency modulated; FM then feeds the idle
+    // oscillator.
+    AudioStream &fmTarget = wanted.carrier == Source::Recording
+                                ? static_cast<AudioStream &>(carrierSamples[i])
+                                : voiceCarriers[i];
+    reconnect(fmToCarrier[i], pick(wanted.fm, voiceFm[i], fmSamples[i], liveFms[i]), fmTarget, 0);
+    reconnect(carrierToMultiply[i], carrier, voiceAmMultiply[i], 0);
+    reconnect(amToMultiply[i], pick(wanted.am, voiceAm[i], amSamples[i], liveAms[i]),
+              voiceAmMultiply[i], 1);
+    if (isLive(wanted.carrier)) {
+      reconnect(liveCarrierInputs[i], liveInput(wanted.carrier), liveCarriers[i], 0);
+    }
+    if (isLive(wanted.fm)) {
+      reconnect(liveFmInputs[i], liveInput(wanted.fm), liveFms[i], 0);
+    }
+    if (isLive(wanted.am)) {
+      reconnect(liveAmInputs[i], liveInput(wanted.am), liveAms[i], 0);
+    }
   }
 }
 
@@ -249,47 +291,64 @@ void applyVoice(int v) {
   const ModSection &am = settings.sections[2];
 
   AudioNoInterrupts();
+  // Silence every stage, then set the one each column uses.
+  voiceCarriers[v].amplitude(0.0f);
+  carrierSamples[v].amplitude(0.0f);
+  liveCarriers[v].amplitude(0.0f);
+  voiceFm[v].amplitude(0.0f);  // no FM output: the carrier runs unmodulated
+  voiceFm[v].offset(0.0f);
+  fmSamples[v].amplitude(0.0f);
+  liveFms[v].amplitude(0.0f);
+  voiceAm[v].amplitude(0.0f);
+  amSamples[v].amplitude(0.0f);
+  liveAms[v].amplitude(0.0f);
+
   const float carrierHz = sectionFrequency(carrier, voice.note);
   const float carrierLevel =
       carrier.enabled ? min(sectionLevel(carrier, voice.velocity) / DAC_PEAK_VOLTS, 1.0f) : 0.0f;
   const float carrierOffset = constrain(carrier.offset / DAC_PEAK_VOLTS, -1.0f, 1.0f);
-  if (routing.carrier) {
+  if (routing.carrier == Source::Recording) {
     setOscillator(carrierSamples[v], carrierHz, carrierLevel, carrierOffset);
-    voiceCarriers[v].amplitude(0.0f);
+  } else if (isLive(routing.carrier)) {
+    liveCarriers[v].amplitude(carrierLevel);
+    liveCarriers[v].offset(carrierOffset);
   } else {
     setOscillator(voiceCarriers[v], carrierHz, carrierLevel, carrierOffset);
-    carrierSamples[v].amplitude(0.0f);
   }
 
-  voiceFm[v].amplitude(0.0f);  // no output: the carrier runs unmodulated
-  voiceFm[v].offset(0.0f);
-  fmSamples[v].amplitude(0.0f);
   if (fm.enabled) {
     // Peak deviation (1 + index) and offset (1 + offset), in octaves, as a
     // fraction of the carrier's FM range. Amplitude 0 would stop the
     // modulator's output (and its offset), hence the small minimum.
-    const float depth = log2f(1.0f + sectionLevel(fm, voice.velocity)) / FM_RANGE_OCTAVES;
+    const float depth = max(log2f(1.0f + sectionLevel(fm, voice.velocity)) / FM_RANGE_OCTAVES,
+                            0.0001f);
     const float shift = constrain(log2f(1.0f + fm.offset) / FM_RANGE_OCTAVES, -1.0f, 1.0f);
     const float hz = sectionFrequency(fm, voice.note);
-    if (routing.fm) {
-      setOscillator(fmSamples[v], hz, max(depth, 0.0001f), shift);
+    if (routing.fm == Source::Recording) {
+      setOscillator(fmSamples[v], hz, depth, shift);
+    } else if (isLive(routing.fm)) {
+      liveFms[v].amplitude(depth);
+      liveFms[v].offset(shift);
     } else {
-      setOscillator(voiceFm[v], hz, max(depth, 0.0001f), shift);
+      setOscillator(voiceFm[v], hz, depth, shift);
     }
   }
 
-  amSamples[v].amplitude(0.0f);
   if (am.enabled) {
     // Multiplier = (1 + offset + index * m) / (1 + |offset| + index), so its
     // peak never exceeds 1.
     const float index = sectionLevel(am, voice.velocity);
     const float scale = 1.0f + fabsf(am.offset) + index;
+    const float depth = max(index / scale, 0.0001f);
+    const float center = (1.0f + am.offset) / scale;
     const float hz = sectionFrequency(am, voice.note);
-    if (routing.am) {
-      setOscillator(amSamples[v], hz, max(index / scale, 0.0001f), (1.0f + am.offset) / scale);
-      voiceAm[v].amplitude(0.0f);
+    if (routing.am == Source::Recording) {
+      setOscillator(amSamples[v], hz, depth, center);
+    } else if (isLive(routing.am)) {
+      liveAms[v].amplitude(depth);
+      liveAms[v].offset(center);
     } else {
-      setOscillator(voiceAm[v], hz, max(index / scale, 0.0001f), (1.0f + am.offset) / scale);
+      setOscillator(voiceAm[v], hz, depth, center);
     }
   } else {
     voiceAm[v].amplitude(1.0f);  // constant table: multiplier = 1

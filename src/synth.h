@@ -21,9 +21,11 @@ enum class Shape : uint8_t {
   Pulse = 7,
   Trapezium = 8,
   SinePower = 9,
-  Recording = 10,  // a recording from the SD card, as one period
+  Recording = 10,   // a recording from the SD card, as one period
+  Microphone = 11,  // the live microphone signal
+  AnalogIn = 12,    // the live signal on A0
 };
-constexpr uint8_t SHAPE_COUNT = 11;
+constexpr uint8_t SHAPE_COUNT = 13;
 
 enum class Section : uint8_t { Carrier = 0, Fm = 1, Am = 2 };
 constexpr uint8_t SECTION_COUNT = 3;

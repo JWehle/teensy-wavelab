@@ -23,6 +23,5 @@ void testSoundService();
 // Blocking self-tests. Each sends TestStarted, then its result event.
 protocol::Status runDacTest();       // DAC current: silence vs. signal
 protocol::Status runLoopbackTest();  // needs jumper pin 7 -> pin 8, no mic
-protocol::Status runAnalogTest();    // needs the A0/A1 level-shift network
 protocol::Status runMidiProbe();     // times MIDI edges on pin 0
 protocol::Status runMidiRaw();       // streams raw MIDI bytes for 8 s

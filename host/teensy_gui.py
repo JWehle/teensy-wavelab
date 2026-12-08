@@ -27,7 +27,7 @@ from PyQt5.QtWidgets import (
 )
 
 import teensy_protocol as tp
-from modulation import ModulationTable, simulate
+from modulation import LIVE_SHAPES, ModulationTable, simulate
 from teensy_protocol import Cmd, Evt, Status
 
 ACCENT = "#4fa3ff"
@@ -60,6 +60,8 @@ def dark_palette() -> QPalette:
     palette.setColor(QPalette.ToolTipText, text)
     palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#6b717d"))
     palette.setColor(QPalette.Disabled, QPalette.WindowText, QColor("#6b717d"))
+    palette.setColor(QPalette.Disabled, QPalette.Text, QColor("#6b717d"))
+    palette.setColor(QPalette.Disabled, QPalette.Base, QColor("#24272e"))
     return palette
 
 
@@ -439,9 +441,12 @@ class SynthTab(QWidget):
         ax.set_xlim(0, t[-1] * scale)
         label_axis(ax, f"time ({unit})", "volts at DAC")
         self.preview_figure.canvas.draw_idle()
+        live = [name for name, s in zip(("carrier", "FM", "AM"), sections)
+                if s["enabled"] and s["shape"] in LIVE_SHAPES]
+        note = (f"  ·  live {', '.join(live)} input not shown" if live else "")
         self.preview_label.setText(
             f"One voice playing {tp.note_name(self.preview_note)} at velocity "
-            f"{self.preview_velocity} (last key played), before the envelope")
+            f"{self.preview_velocity} (last key played), before the envelope{note}")
 
     def gui_note_on(self, note: int) -> None:
         self.piano.gui_notes.add(note)
@@ -522,8 +527,10 @@ class RecorderTab(QWidget):
         meters = QGridLayout()
         self.peak_meter = QProgressBar()
         self.rms_meter = QProgressBar()
+        self.analog_meter = QProgressBar()
         for row, (name, meter) in enumerate((("Mic peak", self.peak_meter),
-                                             ("Mic RMS", self.rms_meter))):
+                                             ("Mic RMS", self.rms_meter),
+                                             ("A0 peak", self.analog_meter))):
             meter.setRange(0, 100)
             meter.setTextVisible(True)
             meter.setFormat("")
@@ -670,7 +677,8 @@ class RecorderTab(QWidget):
         elif self._download is None:
             self.progress.setValue(0)
             self.progress.setFormat("idle")
-        for meter, level in ((self.peak_meter, t["mic_peak"]), (self.rms_meter, t["mic_rms"])):
+        for meter, level in ((self.peak_meter, t["mic_peak"]), (self.rms_meter, t["mic_rms"]),
+                             (self.analog_meter, t["analog_peak"])):
             meter.setValue(level_to_percent(level))
             meter.setFormat(f"{20 * np.log10(level):.0f} dBFS" if level > 1e-6 else "−∞")
 
@@ -955,9 +963,6 @@ class DiagnosticsTab(QWidget):
         (Cmd.DAC_TEST, "DAC current test",
          "Measures the DAC's supply current in silence, with a sine, and in silence "
          "again. Needs the INA226."),
-        (Cmd.ANALOG_TEST, "Analog loopback",
-         "Reads LROUT/ROUT on A0/A1 through the 10 kΩ level-shift network and checks "
-         "level, pitch, DC, and crosstalk."),
         (Cmd.LOOPBACK_TEST, "Digital loopback",
          "Checks the I2S data the Teensy sends. Needs a jumper from pin 7 to pin 8 "
          "with the microphone disconnected."),
@@ -1291,8 +1296,6 @@ class MainWindow(QMainWindow):
             self.diagnostics.show_result(tp.judge_dac_test(e.fields))
         elif kind == Evt.LOOPBACK_RESULT:
             self.diagnostics.show_result(tp.judge_loopback(e.fields))
-        elif kind == Evt.ANALOG_TEST_RESULT:
-            self.diagnostics.show_result(tp.judge_analog(e.fields))
         elif kind == Evt.MIDI_PROBE_RESULT:
             self.diagnostics.show_result(tp.judge_midi_probe(e.fields))
         elif kind == Evt.MIDI_RAW_DATA:
