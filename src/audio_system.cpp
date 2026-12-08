@@ -1,0 +1,238 @@
+#include "audio_system.h"
+
+void AudioRingBuffer::push(const int16_t *samples, uint32_t count) {
+  uint32_t head = head_;
+  for (uint32_t i = 0; i < count; ++i) {
+    data_[(head + i) & mask_] = samples[i];
+  }
+  asm volatile("" ::: "memory");  // samples land before the index moves
+  head_ = head + count;
+}
+
+void AudioRingBuffer::pop(int16_t *samples, uint32_t count) {
+  uint32_t tail = tail_;
+  for (uint32_t i = 0; i < count; ++i) {
+    samples[i] = data_[(tail + i) & mask_];
+  }
+  asm volatile("" ::: "memory");
+  tail_ = tail + count;
+}
+
+void AudioSynthSample::setData(const int16_t *data, uint32_t length) {
+  AudioNoInterrupts();
+  data_ = data;
+  length_ = data ? length : 0;
+  AudioInterrupts();
+}
+
+void AudioSynthSample::frequency(float hz) {
+  // Keep below half the sample rate's worth of phase per sample.
+  const float increment = hz / AUDIO_SAMPLE_RATE_EXACT * 4294967296.0f;
+  increment_ = constrain(increment, 0.0f, 2147483647.0f);
+}
+
+void AudioSynthSample::phase(float degrees) {
+  phase_ = static_cast<uint32_t>(fmodf(degrees, 360.0f) / 360.0f * 4294967295.0f);
+}
+
+void AudioSynthSample::update() {
+  audio_block_t *modulation = receiveReadOnly(0);
+  const int16_t *data = data_;
+  const uint32_t length = length_;
+  if (magnitude_ == 0.0f || data == nullptr || length < 2) {
+    if (modulation) {
+      release(modulation);
+    }
+    return;
+  }
+  audio_block_t *block = allocate();
+  if (block == nullptr) {
+    if (modulation) {
+      release(modulation);
+    }
+    return;
+  }
+  const float base = increment_;
+  const float octavesPerUnit = octaves_ / 32768.0f;
+  const float magnitude = magnitude_;
+  const float offset = offset_;
+  uint32_t phase = phase_;
+  for (int i = 0; i < AUDIO_BLOCK_SAMPLES; ++i) {
+    // Position in the recording: integer index plus a 0..1 fraction.
+    const uint64_t position = static_cast<uint64_t>(phase) * length;
+    const uint32_t index = static_cast<uint32_t>(position >> 32);
+    const float fraction = static_cast<uint32_t>(position) * (1.0f / 4294967296.0f);
+    const float a = data[index];
+    const float b = data[index + 1 < length ? index + 1 : 0];
+    const float value = (a + (b - a) * fraction) * magnitude + offset;
+    block->data[i] = static_cast<int16_t>(constrain(value, -32767.0f, 32767.0f));
+
+    float increment = base;
+    if (modulation) {
+      increment = min(base * exp2f(modulation->data[i] * octavesPerUnit), 2147483647.0f);
+    }
+    phase += static_cast<uint32_t>(increment);
+  }
+  phase_ = phase;
+  transmit(block);
+  release(block);
+  if (modulation) {
+    release(modulation);
+  }
+}
+
+void AudioCaptureRing::start(AudioRingBuffer *ring, uint32_t limit) {
+  AudioNoInterrupts();
+  ring_ = ring;
+  captured_ = 0;
+  dropped_ = 0;
+  limit_ = limit;
+  active_ = true;
+  AudioInterrupts();
+}
+
+void AudioCaptureRing::update() {
+  audio_block_t *block = receiveReadOnly(0);
+  if (block == nullptr) {
+    return;
+  }
+  if (active_) {
+    uint32_t count = AUDIO_BLOCK_SAMPLES;
+    if (limit_ > 0) {
+      count = min(count, limit_ - captured_);
+    }
+    if (ring_->space() >= count) {
+      ring_->push(block->data, count);
+      captured_ = captured_ + count;
+    } else {
+      dropped_ = dropped_ + 1;  // loop() fell more than a ring behind
+    }
+    if (limit_ > 0 && captured_ >= limit_) {
+      active_ = false;
+    }
+  }
+  release(block);
+}
+
+void AudioPlayRing::start(AudioRingBuffer *ring) {
+  AudioNoInterrupts();
+  ring_ = ring;
+  played_ = 0;
+  underruns_ = 0;
+  inputDone_ = false;
+  playing_ = true;
+  AudioInterrupts();
+}
+
+void AudioPlayRing::update() {
+  if (!playing_) {
+    return;
+  }
+  audio_block_t *block = allocate();
+  if (block == nullptr) {
+    return;
+  }
+  const uint32_t count = min(ring_->available(), static_cast<uint32_t>(AUDIO_BLOCK_SAMPLES));
+  ring_->pop(block->data, count);
+  for (uint32_t i = count; i < AUDIO_BLOCK_SAMPLES; ++i) {
+    block->data[i] = 0;
+  }
+  played_ = played_ + count;
+  if (count < AUDIO_BLOCK_SAMPLES) {
+    if (inputDone_) {
+      playing_ = false;
+    } else {
+      underruns_ = underruns_ + 1;  // the SD card fell behind
+    }
+  }
+  transmit(block);
+  release(block);
+}
+
+// Sources first, so each update cycle processes them before the mixers.
+AudioSynthWaveformDc carrierShape;
+AudioSynthWaveform voiceFm[VOICE_COUNT];
+AudioSynthSample fmSamples[VOICE_COUNT];
+AudioSynthWaveform voiceAm[VOICE_COUNT];
+AudioSynthSample amSamples[VOICE_COUNT];
+AudioSynthWaveformModulated voiceCarriers[VOICE_COUNT];
+AudioSynthSample carrierSamples[VOICE_COUNT];
+AudioEffectMultiply voiceAmMultiply[VOICE_COUNT];
+AudioEffectEnvelope voiceEnvelopes[VOICE_COUNT];
+AudioMixer4 voiceMixerLow;   // voices 0-3
+AudioMixer4 voiceMixerHigh;  // voices 4-7
+AudioMixer4 voiceMixerAll;
+AudioPlayRing sdPlayback;
+AudioSynthWaveformSine testSine;
+AudioInputI2S microphoneInput;
+AudioCaptureRing sdCapture;
+AudioRecordQueue microphoneRecordQueue;
+AudioRecordQueue loopbackRightQueue;
+AudioAnalyzePeak microphonePeak;
+AudioAnalyzeRMS microphoneRms;
+AudioMixer4 outputMixerLeft;
+AudioMixer4 outputMixerRight;
+AudioOutputI2S i2sOutput;
+
+// Per-voice wiring is made in audioSetup().
+AudioConnection fmToCarrier[VOICE_COUNT];
+AudioConnection shapeToCarrier[VOICE_COUNT];
+AudioConnection carrierToMultiply[VOICE_COUNT];
+AudioConnection amToMultiply[VOICE_COUNT];
+AudioConnection multiplyToEnvelope[VOICE_COUNT];
+AudioConnection envToMix0(voiceEnvelopes[0], 0, voiceMixerLow, 0);
+AudioConnection envToMix1(voiceEnvelopes[1], 0, voiceMixerLow, 1);
+AudioConnection envToMix2(voiceEnvelopes[2], 0, voiceMixerLow, 2);
+AudioConnection envToMix3(voiceEnvelopes[3], 0, voiceMixerLow, 3);
+AudioConnection envToMix4(voiceEnvelopes[4], 0, voiceMixerHigh, 0);
+AudioConnection envToMix5(voiceEnvelopes[5], 0, voiceMixerHigh, 1);
+AudioConnection envToMix6(voiceEnvelopes[6], 0, voiceMixerHigh, 2);
+AudioConnection envToMix7(voiceEnvelopes[7], 0, voiceMixerHigh, 3);
+AudioConnection lowToAll(voiceMixerLow, 0, voiceMixerAll, 0);
+AudioConnection highToAll(voiceMixerHigh, 0, voiceMixerAll, 1);
+
+AudioConnection synthToLeft(voiceMixerAll, 0, outputMixerLeft, MIX_SYNTH);
+AudioConnection synthToRight(voiceMixerAll, 0, outputMixerRight, MIX_SYNTH);
+AudioConnection playbackToLeft(sdPlayback, 0, outputMixerLeft, MIX_PLAYBACK);
+AudioConnection playbackToRight(sdPlayback, 0, outputMixerRight, MIX_PLAYBACK);
+AudioConnection testSineToLeft(testSine, 0, outputMixerLeft, MIX_TEST_SINE);
+AudioConnection testSineToRight(testSine, 0, outputMixerRight, MIX_TEST_SINE);
+AudioConnection mixerToLeft(outputMixerLeft, 0, i2sOutput, 0);
+AudioConnection mixerToRight(outputMixerRight, 0, i2sOutput, 1);
+
+AudioConnection micToCapture(microphoneInput, 0, sdCapture, 0);
+AudioConnection micToRecordQueue(microphoneInput, 0, microphoneRecordQueue, 0);
+AudioConnection micToPeak(microphoneInput, 0, microphonePeak, 0);
+AudioConnection micToRms(microphoneInput, 0, microphoneRms, 0);
+AudioConnection inputRightToLoopback(microphoneInput, 1, loopbackRightQueue, 0);
+
+void audioSetup() {
+  // Each voice holds up to 3 blocks during an update; 8 voices plus the
+  // record queue and mixers fit comfortably in 120.
+  AudioMemory(120);
+  for (int i = 0; i < VOICE_COUNT; ++i) {
+    fmToCarrier[i].connect(voiceFm[i], 0, voiceCarriers[i], 0);
+    shapeToCarrier[i].connect(carrierShape, 0, voiceCarriers[i], 1);
+    carrierToMultiply[i].connect(voiceCarriers[i], 0, voiceAmMultiply[i], 0);
+    amToMultiply[i].connect(voiceAm[i], 0, voiceAmMultiply[i], 1);
+    multiplyToEnvelope[i].connect(voiceAmMultiply[i], 0, voiceEnvelopes[i], 0);
+  }
+  for (int i = 0; i < 4; ++i) {
+    voiceMixerLow.gain(i, 1.0f);
+    voiceMixerHigh.gain(i, 1.0f);
+  }
+  voiceMixerAll.gain(0, 1.0f);
+  voiceMixerAll.gain(1, 1.0f);
+  voiceMixerAll.gain(2, 0.0f);
+  voiceMixerAll.gain(3, 0.0f);
+
+  // Mixer inputs default to gain 1.0: set every one explicitly.
+  AudioMixer4 *outputs[] = {&outputMixerLeft, &outputMixerRight};
+  for (AudioMixer4 *mixer : outputs) {
+    mixer->gain(MIX_SYNTH, 1.0f);
+    mixer->gain(MIX_PLAYBACK, 1.0f);
+    mixer->gain(MIX_TEST_SINE, 0.0f);
+    mixer->gain(3, 0.0f);
+  }
+  testSine.amplitude(0.0f);
+}

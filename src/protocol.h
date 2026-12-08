@@ -1,0 +1,299 @@
+// Binary USB protocol shared with host/teensy_protocol.py. See PROTOCOL.md.
+//
+// Every packet is [type:u8][body...], COBS-encoded and terminated by 0x00.
+// Bodies are packed little-endian structs. Commands (host -> board) are
+// 0x01-0x7F; events (board -> host) are 0x80-0xFF.
+#pragma once
+
+#include <Arduino.h>
+
+namespace protocol {
+
+constexpr uint32_t VERSION = 4;
+
+// Recording file names (no folder), NUL-padded.
+constexpr size_t NAME_LENGTH = 40;
+
+enum class Command : uint8_t {
+  Ping = 0x01,
+  GetSettings = 0x02,
+  SetTelemetry = 0x03,
+  SetModulation = 0x10,
+  LoadSectionRecording = 0x11,
+  SetEnvelope = 0x13,
+  NoteOn = 0x14,
+  NoteOff = 0x15,
+  AllNotesOff = 0x16,
+  TestSound = 0x17,
+  RecordStart = 0x20,
+  PlayFile = 0x21,
+  DownloadFile = 0x22,
+  StopAudio = 0x23,
+  ListRecordings = 0x24,
+  DeleteRecording = 0x25,
+  DacTest = 0x30,
+  LoopbackTest = 0x31,
+  AnalogTest = 0x32,
+  MidiProbe = 0x33,
+  MidiRaw = 0x34,
+};
+
+enum class Event : uint8_t {
+  Pong = 0x81,
+  Settings = 0x82,
+  Ack = 0x83,
+  Telemetry = 0x84,
+  MidiMessage = 0x85,
+  RecordingDone = 0x86,
+  PlaybackStarted = 0x87,
+  PlaybackDone = 0x88,
+  RecordingHeader = 0x89,
+  RecordingChunk = 0x8A,
+  RecordingEnd = 0x8B,
+  RecordingStarted = 0x8C,
+  RecordingEntry = 0x8D,
+  RecordingListEnd = 0x8E,
+  TestStarted = 0x8F,
+  DacTestResult = 0x90,
+  LoopbackResult = 0x91,
+  AnalogTestResult = 0x92,
+  MidiProbeResult = 0x93,
+  MidiRawData = 0x94,
+  MidiRawEnd = 0x95,
+  Log = 0x9F,
+};
+
+enum class Status : uint8_t {
+  Ok = 0,
+  Busy = 1,
+  NoRecording = 2,  // unused since version 3
+  BadRequest = 3,
+  Failed = 4,
+  UnknownCommand = 5,
+  NoCard = 6,
+  NotFound = 7,
+};
+
+// ----- Command bodies -----
+
+struct __attribute__((packed)) SetTelemetryBody {
+  uint16_t periodMs;  // 0 = off
+};
+// One column of the modulation table (Carrier, FM or AM). 24 bytes.
+struct __attribute__((packed)) ModSectionWire {
+  uint8_t enabled;
+  uint8_t shape;            // 0 DC, 1 sine, 2 square, 3 triangle, 4 ramp up,
+                            // 5 ramp down, 6 noise, 7 pulse, 8 trapezium,
+                            // 9 sine power, 10 recording (load one first)
+  uint8_t frequencyFromMidi;
+  float frequency;          // Hz, or ratio of the MIDI note pitch
+  uint8_t levelFromVelocity;
+  float level;              // carrier: peak volts; FM/AM: index (1.0 = 100 %)
+  float offset;             // carrier: volts; FM/AM: fraction
+  float symmetry;           // 0..1
+  float phaseDegrees;       // 0..360
+};
+struct __attribute__((packed)) SetModulationBody {
+  uint8_t section;  // 0 carrier, 1 FM, 2 AM
+  ModSectionWire value;
+};
+struct __attribute__((packed)) LoadSectionRecordingBody {
+  uint8_t section;
+  char name[NAME_LENGTH];  // a WAV in /recordings, 44.1 kHz, at most 1 s
+};
+struct __attribute__((packed)) SetEnvelopeBody {
+  float attackMs;
+  float releaseMs;
+};
+struct __attribute__((packed)) NoteOnBody {
+  uint8_t note;
+  uint8_t velocity;
+};
+struct __attribute__((packed)) NoteOffBody {
+  uint8_t note;
+};
+struct __attribute__((packed)) RecordStartBody {
+  uint32_t durationMs;  // 0 = record until StopAudio
+  uint32_t localTime;   // host clock, seconds since 1970 in local time; names the file
+};
+struct __attribute__((packed)) FileNameBody {
+  char name[NAME_LENGTH];
+};
+struct __attribute__((packed)) TestSoundBody {
+  uint8_t kind;  // 0 tone, 1 chord, 2 left, 3 right, 4 sweep
+};
+
+// ----- Event bodies -----
+
+struct __attribute__((packed)) PongBody {
+  uint32_t protocolVersion;
+  uint32_t uptimeMs;
+  uint8_t powerSensorFound;
+  uint32_t sampleRate;
+  uint8_t sdCardPresent;
+  uint8_t voiceCount;
+};
+
+struct __attribute__((packed)) SettingsBody {
+  float attackMs;
+  float releaseMs;
+  ModSectionWire sections[3];  // carrier, FM, AM
+  char recordingNames[3][NAME_LENGTH];  // loaded for the Recording type; "" = none
+  uint32_t recordingSamples[3];
+};
+
+struct __attribute__((packed)) AckBody {
+  uint8_t command;
+  uint8_t status;
+};
+
+struct __attribute__((packed)) TelemetryBody {
+  uint32_t uptimeMs;
+  uint8_t powerValid;
+  float busVolts;
+  float currentMilliamps;
+  float audioCpu;
+  float audioCpuMax;
+  uint16_t audioMemory;
+  uint16_t audioMemoryMax;
+  uint8_t audioMode;  // 0 idle, 1 recording, 2 playing, 3 test sound
+  uint32_t recordedSamples;
+  uint32_t playbackPosition;
+  uint32_t targetSamples;  // recording limit or playback length; 0 = none
+  float micPeak;  // 0..1 since the last telemetry packet
+  float micRms;
+  uint8_t voicesSounding;  // bitmask
+  uint8_t voicesHeld;      // bitmask
+};
+
+struct __attribute__((packed)) MidiMessageBody {
+  uint8_t status;
+  uint8_t data1;
+  uint8_t data2;
+};
+
+enum class RecordingResult : uint8_t {
+  LengthReached = 0,
+  Stopped = 1,
+  NoMicData = 2,   // no I2S data: the file is deleted
+  CardError = 3,   // write failed, card full, or card removed
+};
+
+struct __attribute__((packed)) RecordingStartedBody {
+  char name[NAME_LENGTH];
+  uint32_t targetSamples;  // 0 = until stopped
+};
+
+struct __attribute__((packed)) RecordingDoneBody {
+  uint8_t result;  // RecordingResult
+  uint32_t samples;
+  uint16_t peak;
+  float rms;
+  int16_t minimum;
+  int16_t maximum;
+  uint32_t droppedBlocks;  // 128-sample blocks lost because the card was too slow
+  char name[NAME_LENGTH];
+};
+
+struct __attribute__((packed)) PlaybackStartedBody {
+  float gain;
+  uint32_t samples;
+  char name[NAME_LENGTH];
+};
+
+struct __attribute__((packed)) RecordingEntryBody {
+  char name[NAME_LENGTH];
+  uint32_t samples;     // per channel
+  uint32_t sampleRate;  // 0 if the file is not a readable 16-bit PCM WAV
+  uint8_t channels;
+  uint16_t peak;        // 0 if unknown (files not recorded by the board)
+  uint32_t created;     // local time, seconds since 1970; 0 if unknown
+  uint32_t bytes;
+};
+
+struct __attribute__((packed)) RecordingListEndBody {
+  uint32_t count;
+  uint8_t cardPresent;
+  uint64_t totalBytes;
+  uint64_t freeBytes;
+};
+
+struct __attribute__((packed)) RecordingHeaderBody {
+  uint32_t samples;
+  uint32_t sampleRate;
+};
+
+constexpr size_t RECORDING_CHUNK_SAMPLES = 1024;
+struct __attribute__((packed)) RecordingChunkHeader {
+  uint32_t offset;  // followed by up to RECORDING_CHUNK_SAMPLES int16 samples
+};
+
+struct __attribute__((packed)) TestStartedBody {
+  uint8_t command;
+  uint16_t durationMs;
+};
+
+struct __attribute__((packed)) CurrentStatsBody {
+  float mean;
+  float minimum;
+  float maximum;
+};
+struct __attribute__((packed)) DacTestResultBody {
+  CurrentStatsBody silenceBefore;
+  CurrentStatsBody signal;
+  CurrentStatsBody silenceAfter;
+};
+
+struct __attribute__((packed)) ChannelLevelBody {
+  float rms;
+  float frequency;
+};
+// phases: 0 silence, 1 sine on left, 2 sine on right; channels: 0 left, 1 right
+struct __attribute__((packed)) LoopbackResultBody {
+  ChannelLevelBody levels[3][2];
+};
+
+struct __attribute__((packed)) AnalogLevelBody {
+  float adcVolts;
+  float dcVolts;
+  float acRmsVolts;
+  float frequency;
+};
+struct __attribute__((packed)) AnalogTestResultBody {
+  AnalogLevelBody levels[3][2];
+};
+
+struct __attribute__((packed)) MidiProbeResultBody {
+  uint32_t edges;
+  uint32_t glitches;
+  uint32_t lowPulseBits[10];  // index 0..8 = 1..9 bits, 9 = longer
+  float shortestLowUs;
+  float shortestHighUs;
+  float lowErrorUs;   // median deviation from a whole number of bits
+  float highErrorUs;
+};
+
+struct __attribute__((packed)) MidiRawEndBody {
+  uint32_t count;
+};
+
+// ----- Sending -----
+
+void send(Event type, const void *body = nullptr, size_t length = 0);
+
+template <typename T>
+void sendBody(Event type, const T &body) {
+  send(type, &body, sizeof(T));
+}
+
+void sendAck(Command command, Status status);
+void sendLog(const char *text);
+
+// ----- Receiving -----
+
+using Handler = void (*)(uint8_t type, const uint8_t *body, size_t length);
+
+// Reads available USB bytes and calls handler once per complete packet.
+void poll(Handler handler);
+
+}  // namespace protocol

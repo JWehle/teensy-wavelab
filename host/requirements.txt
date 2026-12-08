@@ -1,0 +1,4 @@
+pyserial>=3.4
+numpy
+matplotlib
+PyQt5
