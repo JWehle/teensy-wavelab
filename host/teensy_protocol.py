@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import serial
 from serial.tools import list_ports
 
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 NAME_LENGTH = 40  # recording file names, NUL-padded
 TEENSY_USB_VID = 0x16C0
 
@@ -82,6 +82,8 @@ class Cmd(IntEnum):
     NOTE_OFF = 0x15
     ALL_NOTES_OFF = 0x16
     TEST_SOUND = 0x17
+    SET_MIDI_OPTIONS = 0x18
+    MIDI_INJECT = 0x19
     RECORD_START = 0x20
     PLAY_FILE = 0x21
     DOWNLOAD_FILE = 0x22
@@ -121,7 +123,6 @@ class Evt(IntEnum):
 class Status(IntEnum):
     OK = 0
     BUSY = 1
-    NO_RECORDING = 2
     BAD_REQUEST = 3
     FAILED = 4
     UNKNOWN_COMMAND = 5
@@ -152,6 +153,13 @@ class Shape(IntEnum):
     ANALOG_IN = 12  # live signal on A0
 
 
+class LevelSource(IntEnum):
+    """What scales a column's Amplitude/Index (the value is the maximum)."""
+    FIXED = 0
+    VELOCITY = 1
+    MOD_WHEEL = 2
+
+
 class Section(IntEnum):
     CARRIER = 0
     FM = 1
@@ -161,7 +169,7 @@ class Section(IntEnum):
 # One column of the modulation table (ModSectionWire in protocol.h).
 SECTION_FORMAT = "<BBBfBffff"
 SECTION_FIELDS = ("enabled", "shape", "frequency_from_midi", "frequency",
-                  "level_from_velocity", "level", "offset", "symmetry", "phase_degrees")
+                  "level_source", "level", "offset", "symmetry", "phase_degrees")
 SECTION_SIZE = struct.calcsize(SECTION_FORMAT)
 
 
@@ -188,6 +196,8 @@ COMMAND_FORMATS: Dict[Cmd, Tuple[str, Tuple[str, ...]]] = {
     Cmd.NOTE_ON: ("<BB", ("note", "velocity")),
     Cmd.NOTE_OFF: ("<B", ("note",)),
     Cmd.TEST_SOUND: ("<B", ("kind",)),
+    Cmd.SET_MIDI_OPTIONS: ("<BB", ("bend_range", "midi_channel")),
+    Cmd.MIDI_INJECT: ("<BBB", ("status", "data1", "data2")),
     Cmd.LOAD_SECTION_RECORDING: (f"<B{NAME_LENGTH}s", ("section", "name")),
     Cmd.RECORD_START: ("<II", ("duration_ms", "local_time")),
     Cmd.PLAY_FILE: (f"<{NAME_LENGTH}s", ("name",)),
@@ -202,11 +212,12 @@ EVENT_FORMATS: Dict[Evt, Tuple[str, Tuple[str, ...]]] = {
     Evt.PONG: ("<IIBIBB", ("protocol_version", "uptime_ms", "power_sensor_found",
                            "sample_rate", "sd_card_present", "voice_count")),
     Evt.ACK: ("<BB", ("command", "status")),
-    Evt.TELEMETRY: ("<IBffffHHBIIIffBBf", (
+    Evt.TELEMETRY: ("<IBffffHHBIIIffBBfhBBI", (
         "uptime_ms", "power_valid", "bus_volts", "current_ma", "audio_cpu",
         "audio_cpu_max", "audio_memory", "audio_memory_max", "audio_mode",
         "recorded_samples", "playback_position", "target_samples",
-        "mic_peak", "mic_rms", "voices_sounding", "voices_held", "analog_peak")),
+        "mic_peak", "mic_rms", "voices_sounding", "voices_held", "analog_peak",
+        "pitch_bend", "mod_wheel", "sustain", "loop_max_us")),
     Evt.MIDI_MESSAGE: ("<BBB", ("status", "data1", "data2")),
     Evt.RECORDING_DONE: (f"<BIHfhhI{NAME_LENGTH}s", (
         "result", "samples", "peak", "rms", "minimum", "maximum", "dropped_blocks", "name")),
@@ -286,10 +297,12 @@ def decode_event(packet: bytes) -> Optional[Event]:
                             for name, value in zip(names, struct.unpack(fmt, body))})
     if kind == Evt.SETTINGS:
         # attack, release, the carrier, FM, and AM sections, then each
-        # section's loaded recording: names, then sample counts.
+        # section's loaded recording: names, then sample counts; then the
+        # MIDI options.
         names_at = 8 + 3 * SECTION_SIZE
         counts_at = names_at + 3 * NAME_LENGTH
-        if len(body) != counts_at + 12:
+        options_at = counts_at + 12
+        if len(body) != options_at + 2:
             return None
         attack_ms, release_ms = struct.unpack_from("<ff", body)
         sections = [dict(zip(SECTION_FIELDS, struct.unpack_from(SECTION_FORMAT, body,
@@ -300,8 +313,10 @@ def decode_event(packet: bytes) -> Optional[Event]:
             raw = body[names_at + i * NAME_LENGTH:names_at + (i + 1) * NAME_LENGTH]
             section["recording_name"] = _from_wire(raw)
             section["recording_samples"] = counts[i]
+        bend_range, midi_channel = struct.unpack_from("<BB", body, options_at)
         return Event(kind, {"attack_ms": attack_ms, "release_ms": release_ms,
-                            "sections": sections})
+                            "sections": sections, "bend_range": bend_range,
+                            "midi_channel": midi_channel})
     if kind == Evt.RECORDING_CHUNK:
         (offset,) = struct.unpack_from("<I", body)
         return Event(kind, {"offset": offset}, body[4:])
@@ -470,6 +485,11 @@ def judge_midi_probe(r: Dict[str, float]) -> Verdict:
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
 
+CONTROLLER_NAMES = {1: "Mod wheel", 7: "Volume", 10: "Pan", 11: "Expression",
+                    64: "Sustain pedal", 120: "All sound off", 121: "Reset controllers",
+                    123: "All notes off"}
+
+
 def note_name(note: int) -> str:
     return f"{NOTE_NAMES[note % 12]}{note // 12 - 1}"
 
@@ -483,6 +503,9 @@ def describe_midi(status: int, data1: int, data2: int) -> str:
     if kind == 0xA0:
         return f"Ch {channel:2d}  Poly aftertouch {note_name(data1)}  pressure {data2}"
     if kind == 0xB0:
+        name = CONTROLLER_NAMES.get(data1)
+        if name:
+            return f"Ch {channel:2d}  {name} ({data1})  value {data2}"
         return f"Ch {channel:2d}  Control change {data1}  value {data2}"
     if kind == 0xC0:
         return f"Ch {channel:2d}  Program change {data1}"

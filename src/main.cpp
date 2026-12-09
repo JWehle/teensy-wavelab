@@ -1,4 +1,5 @@
-// Teensy 4.1 MIDI synth + PCM5102A DAC + INMP441 mic + INA226 power monitor.
+// Teensy Synth Lab: Teensy 4.1 MIDI synth and sampler + PCM5102A DAC +
+// INMP441 mic + SD card + INA226 power monitor.
 // All host communication uses the binary protocol in protocol.h; run
 // host/teensy_gui.py to control the board.
 #include <Arduino.h>
@@ -18,15 +19,16 @@ uint32_t lastTelemetryAt = 0;
 float micPeak = 0.0f;
 float micRms = 0.0f;
 float analogInputPeak = 0.0f;
+uint32_t loopMaxUs = 0;  // longest loop() pass since the last telemetry packet
 
 protocol::ModSectionWire toWire(const ModSection &s) {
   return {s.enabled,   static_cast<uint8_t>(s.shape), s.frequencyFromMidi, s.frequency,
-          s.levelFromVelocity, s.level, s.offset, s.symmetry, s.phaseDegrees};
+          static_cast<uint8_t>(s.levelSource), s.level, s.offset, s.symmetry, s.phaseDegrees};
 }
 
 ModSection fromWire(const protocol::ModSectionWire &w) {
   return {w.enabled != 0,  static_cast<Shape>(w.shape), w.frequencyFromMidi != 0,
-          w.frequency,     w.levelFromVelocity != 0,    w.level,
+          w.frequency,     static_cast<LevelSource>(w.levelSource), w.level,
           w.offset,        w.symmetry,                  w.phaseDegrees};
 }
 
@@ -40,6 +42,8 @@ void sendSettings() {
     memcpy(body.recordingNames[i], s.recordingNames[i], protocol::NAME_LENGTH);
     body.recordingSamples[i] = s.recordingSamples[i];
   }
+  body.bendRangeSemitones = s.bendRangeSemitones;
+  body.midiChannel = s.midiChannel;
   protocol::sendBody(protocol::Event::Settings, body);
 }
 
@@ -111,9 +115,15 @@ void sendTelemetry() {
   body.voicesSounding = sounding;
   body.voicesHeld = held;
   body.analogPeak = analogInputPeak;
+  const MidiControls &controls = synthMidiControls();
+  body.pitchBend = controls.pitchBend;
+  body.modWheel = controls.modWheel;
+  body.sustain = controls.sustain;
+  body.loopMaxUs = loopMaxUs;
   protocol::sendBody(protocol::Event::Telemetry, body);
   micPeak = 0.0f;
   analogInputPeak = 0.0f;
+  loopMaxUs = 0;
 }
 
 // Keeps the loudest mic reading between telemetry packets.
@@ -205,7 +215,7 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
 
     case Command::NoteOff: {
       protocol::NoteOffBody request;
-      if (!readBody(body, length, request)) {
+      if (!readBody(body, length, request) || request.note > 127) {
         return Status::BadRequest;
       }
       synthNoteOff(request.note);
@@ -215,6 +225,27 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
     case Command::AllNotesOff:
       synthAllNotesOff();
       return Status::Ok;
+
+    case Command::SetMidiOptions: {
+      protocol::SetMidiOptionsBody request;
+      if (!readBody(body, length, request) ||
+          !synthSetMidiOptions(request.bendRangeSemitones, request.midiChannel)) {
+        return Status::BadRequest;
+      }
+      sendSettings();
+      return Status::Ok;
+    }
+
+    case Command::MidiInject: {
+      protocol::MidiInjectBody request;
+      // Channel messages only, with 7-bit data.
+      if (!readBody(body, length, request) || request.status < 0x80 ||
+          request.status >= 0xF0 || request.data1 > 127 || request.data2 > 127) {
+        return Status::BadRequest;
+      }
+      midiInputHandle(request.status, request.data1, request.data2);
+      return Status::Ok;
+    }
 
     case Command::TestSound: {
       protocol::TestSoundBody request;
@@ -296,8 +327,10 @@ void setup() {
 }
 
 void loop() {
+  const uint32_t startedAt = micros();
   protocol::poll(onPacket);
   midiInputService();
+  synthService();
   recorderService();
   testSoundService();
   serviceMicMeters();
@@ -306,4 +339,5 @@ void loop() {
     lastTelemetryAt = millis();
     sendTelemetry();
   }
+  loopMaxUs = max(loopMaxUs, micros() - startedAt);
 }

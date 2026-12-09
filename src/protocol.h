@@ -9,7 +9,7 @@
 
 namespace protocol {
 
-constexpr uint32_t VERSION = 5;
+constexpr uint32_t VERSION = 6;
 
 // Recording file names (no folder), NUL-padded.
 constexpr size_t NAME_LENGTH = 40;
@@ -25,6 +25,8 @@ enum class Command : uint8_t {
   NoteOff = 0x15,
   AllNotesOff = 0x16,
   TestSound = 0x17,
+  SetMidiOptions = 0x18,
+  MidiInject = 0x19,
   RecordStart = 0x20,
   PlayFile = 0x21,
   DownloadFile = 0x22,
@@ -66,7 +68,7 @@ enum class Event : uint8_t {
 enum class Status : uint8_t {
   Ok = 0,
   Busy = 1,
-  NoRecording = 2,  // unused since version 3
+  // 2 was NoRecording (unused since version 3)
   BadRequest = 3,
   Failed = 4,
   UnknownCommand = 5,
@@ -88,7 +90,7 @@ struct __attribute__((packed)) ModSectionWire {
                             // 11 microphone, 12 analog input (A0)
   uint8_t frequencyFromMidi;
   float frequency;          // Hz, or ratio of the MIDI note pitch
-  uint8_t levelFromVelocity;
+  uint8_t levelSource;      // 0 fixed, 1 key velocity, 2 mod wheel (level = maximum)
   float level;              // carrier: peak volts; FM/AM: index (1.0 = 100 %)
   float offset;             // carrier: volts; FM/AM: fraction
   float symmetry;           // 0..1
@@ -120,6 +122,16 @@ struct __attribute__((packed)) RecordStartBody {
 struct __attribute__((packed)) FileNameBody {
   char name[NAME_LENGTH];
 };
+struct __attribute__((packed)) SetMidiOptionsBody {
+  uint8_t bendRangeSemitones;  // 0..24
+  uint8_t midiChannel;         // 0 = all (omni), 1..16
+};
+// A channel message handled exactly as if it came from the DIN input.
+struct __attribute__((packed)) MidiInjectBody {
+  uint8_t status;
+  uint8_t data1;
+  uint8_t data2;
+};
 struct __attribute__((packed)) TestSoundBody {
   uint8_t kind;  // 0 tone, 1 chord, 2 left, 3 right, 4 sweep
 };
@@ -141,6 +153,8 @@ struct __attribute__((packed)) SettingsBody {
   ModSectionWire sections[3];  // carrier, FM, AM
   char recordingNames[3][NAME_LENGTH];  // loaded for the Recording type; "" = none
   uint32_t recordingSamples[3];
+  uint8_t bendRangeSemitones;
+  uint8_t midiChannel;  // 0 = omni
 };
 
 struct __attribute__((packed)) AckBody {
@@ -166,6 +180,10 @@ struct __attribute__((packed)) TelemetryBody {
   uint8_t voicesSounding;  // bitmask
   uint8_t voicesHeld;      // bitmask
   float analogPeak;        // A0 input, 0..1 since the last telemetry packet
+  int16_t pitchBend;       // -8192..8191
+  uint8_t modWheel;        // 0..127
+  uint8_t sustain;         // 1 = pedal down
+  uint32_t loopMaxUs;      // longest loop() pass since the last telemetry packet
 };
 
 struct __attribute__((packed)) MidiMessageBody {
@@ -193,7 +211,7 @@ struct __attribute__((packed)) RecordingDoneBody {
   float rms;
   int16_t minimum;
   int16_t maximum;
-  uint32_t droppedBlocks;  // 128-sample blocks lost because the card was too slow
+  uint32_t droppedBlocks;  // audio blocks (AUDIO_BLOCK_SAMPLES each) lost: the card was too slow
   char name[NAME_LENGTH];
 };
 

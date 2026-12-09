@@ -43,6 +43,7 @@ bool writeRegister(uint8_t reg, uint16_t value) {
 
 bool powerSetup() {
   Wire.begin();
+  Wire.setClock(400000);  // fast mode: a reading blocks loop() for less time
   uint16_t manufacturer = 0;
   found = readRegister(REG_MANUFACTURER, manufacturer) &&
           manufacturer == TEXAS_INSTRUMENTS_ID &&

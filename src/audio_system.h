@@ -17,6 +17,9 @@
 #include <Audio.h>
 
 constexpr int VOICE_COUNT = 8;
+// Each voice holds up to 3 blocks during an update; 8 voices plus the mixers
+// and record queues peak near 30.
+constexpr int AUDIO_MEMORY_BLOCKS = 120;
 
 // Output mixer inputs.
 constexpr int MIX_SYNTH = 0;

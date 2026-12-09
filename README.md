@@ -1,9 +1,14 @@
-# Teensy 4.1 MIDI synth, PCM5102A, INMP441, and INA226 test
+# Teensy Synth Lab
 
-An 8-voice MIDI synthesizer on a Teensy 4.1: a DIN MIDI keyboard plays
-through a PCM5102A I2S DAC, an INMP441 I2S microphone records five-second
-clips, and an INA226 monitors the DAC's supply current. A Python control panel
-(`host/teensy_gui.py`) talks to the board over a binary USB protocol.
+An 8-voice synthesizer and sampler on a Teensy 4.1, played from a DIN MIDI
+keyboard. Each voice has a Carrier / FM / AM modulation table modeled on the
+Digilent WaveForms generator, with 13 waveform types: the classic shapes,
+recordings from the SD card, and the live microphone or analog input. Pitch
+bend, the mod wheel, and the sustain pedal work as on any synth. An
+INMP441 microphone records to the SD card, a PCM5102A I2S DAC plays the
+output, and an INA226 monitors the DAC's supply current. The Teensy Synth Lab
+control panel (`host/teensy_gui.py`) talks to the board over a binary USB
+protocol.
 
 ## Project layout
 
@@ -12,14 +17,16 @@ clips, and an INA226 monitors the DAC's supply current. A Python control panel
 | `src/main.cpp` | Setup, main loop, and command dispatch |
 | `src/protocol.*` | Binary USB protocol: COBS framing and packet structs |
 | `src/audio_system.*` | Every Teensy Audio Library object and connection |
-| `src/synth.*` | 8-voice synth: voice allocation, carrier/FM/AM modulation, velocity, envelope |
+| `src/synth.*` | 8-voice synth: voice allocation, carrier/FM/AM modulation, velocity, pitch bend, mod wheel, sustain, envelope |
 | `src/recorder.*` | Microphone recording to the SD card, playback, listing, download |
-| `src/midi_input.*` | DIN MIDI parser on Serial1 |
+| `src/midi_input.*` | DIN MIDI parser on Serial1: notes, pitch bend, controllers, channel filter |
 | `src/power.*` | INA226 driver |
 | `src/diagnostics.*` | Test sounds and hardware self-tests |
 | `host/teensy_protocol.py` | Python side of the protocol and the self-test PASS/FAIL rules |
 | `host/teensy_gui.py` | PyQt5 control panel |
 | `host/modulation.py` | The GUI's Carrier/FM/AM table and output preview |
+| `host/hardware_test.py` | Hardware regression test: run it after any change |
+| `upload_retry.py` | PlatformIO hook that retries a failed first upload |
 | `PROTOCOL.md` | Packet reference |
 
 ## Requirements
@@ -42,8 +49,31 @@ Connect the Teensy by USB, then upload with:
 pio run -t upload
 ```
 
-This project uses PlatformIO's Teensy command-line uploader. If it waits for
-the board, press the button on the Teensy to enter programming mode.
+This project uses PlatformIO's Teensy command-line uploader. The first write
+after the board reboots into its bootloader sometimes fails with `error
+writing to Teensy`; `upload_retry.py` retries it automatically, so that
+message followed by `SUCCESS` is normal. If the upload waits for the board,
+close the control panel (it holds the USB port) or press the button on the
+Teensy.
+
+The audio library runs with 64-sample blocks (`-DAUDIO_BLOCK_SAMPLES=64` in
+`platformio.ini`), half the default, so sound leaves the DAC about 3 ms
+sooner after a key press.
+
+## Testing
+
+With the board connected and the control panel closed, run:
+
+```sh
+python host/hardware_test.py
+```
+
+It checks the protocol, input validation, voice allocation, pitch bend, mod
+wheel, sustain, and channel filter (by injecting MIDI), audio CPU and main
+loop timing, the live inputs, SD recording, playback, listing, download, and
+deletion, the Recording type, and the DAC. It records two short clips and
+deletes them afterwards. Use `--skip-sd` to leave the card alone. Don't play
+the MIDI keyboard while it runs.
 
 ## Wiring
 
@@ -116,7 +146,17 @@ the MIDI timing probe (Diagnostics tab) to check.
 
 ## Synth behavior
 
-- MIDI arrives on **pin 0 (Serial1 RX)** at 31,250 baud.
+- MIDI arrives on **pin 0 (Serial1 RX)** at 31,250 baud, on all channels or
+  the one chosen on the Synth tab.
+- **Pitch bend** bends every note by up to ±2 semitones (set 0–24 on the
+  Synth tab). It applies to every column whose frequency follows the MIDI
+  note.
+- **Mod wheel** (CC1): set any Amplitude/Index to *Mod wheel · … max* and the
+  wheel scales it from nothing up to that value. *Mod wheel · 3 % max* on a
+  6 Hz sine FM is classic wheel vibrato; on AM it is tremolo.
+- **Sustain pedal** (CC64): released keys keep sounding while the pedal is
+  down. CC123 (all notes off), CC120 (all sound off), and CC121 (reset
+  controllers) work too.
 - 8-voice polyphony: chords play every held note. With more than 8 notes, the
   oldest released (fading) note is reused first, then the oldest held note.
 - Each voice is a carrier oscillator with optional frequency modulation (FM)
@@ -141,18 +181,20 @@ the MIDI timing probe (Diagnostics tab) to check.
   another copy of the mic signal, which feeds back easily.
 - Any frequency can follow the MIDI note (times a ratio, such as ×2 for an
   octave up), and any amplitude or index can follow key velocity (squared
-  curve, so soft playing stays audible).
+  curve, so soft playing stays audible) or the mod wheel.
 - Square, pulse, and ramps are bandlimited on the carrier, so high notes don't
   alias.
 - By default the carrier is a velocity-sensitive square at the MIDI pitch,
   peaking at 0.75 V per voice, so four full-velocity notes reach the DAC's
   2.97 V full scale. The same mix goes to both DAC channels.
 - See PROTOCOL.md for exactly how the FM and AM index values are applied.
-- The onboard LED is lit while any key is held.
+- The onboard LED is lit while any key (or the sustain pedal) holds a note.
+- Voices that have finished their release stop computing, so an idle synth
+  uses under 3% of the audio CPU and eight voices with FM and AM about 10%.
 - Recordings go to the SD card in the Teensy 4.1's built-in slot, as 16-bit
   mono 44.1 kHz WAV files in `/recordings`, named by date and time
   (`rec_2026-12-08_14-30-05.wav`). Type a length in seconds, or leave it empty
-  to record until Stop. A 3 s buffer between the audio interrupt and the card
+  to record until Stop. A 1.5 s buffer between the audio interrupt and the card
   absorbs slow card writes, so nothing is lost.
 - Any 16-bit 44.1 kHz mono or stereo WAV copied into `/recordings` can be
   played too. The board's own recordings play normalized so the peak reaches
@@ -174,7 +216,7 @@ connects automatically when it finds one Teensy.
 
 | Tab | What it does |
 | --- | --- |
-| Synth | Carrier/FM/AM modulation table with a live output preview, attack and release; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; a live MIDI monitor |
+| Synth | Carrier/FM/AM modulation table with a live output preview, attack and release; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; on-screen pitch bend and mod wheels and a sustain pedal button (or hold the space bar), which also follow the MIDI keyboard's; bend range and MIDI channel; a live MIDI monitor |
 | Recorder | Record to the SD card for a set length or until Stop; list of recordings on the card (play on the board, download and plot, save WAV to the PC, delete); mic peak/RMS meters; waveform and spectrum plots |
 | Power | Live INA226 bus voltage, current, and power; 30 s history plots; CSV export |
 | Diagnostics | DAC current test, digital loopback, MIDI timing probe, MIDI raw bytes, each with a PASS/FAIL verdict |

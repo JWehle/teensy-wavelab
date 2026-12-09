@@ -1,4 +1,4 @@
-# USB protocol (version 5)
+# Teensy Synth Lab USB protocol (version 6)
 
 The board and the host exchange binary packets over the Teensy's USB serial
 port. The baud rate is ignored. The definitions live in `src/protocol.h`
@@ -40,8 +40,10 @@ result, then the `Ack`.
 | 0x13 | SetEnvelope | `attack_ms:f32 release_ms:f32` | Attack 0–2000 ms, release 0–5000 ms. Sends `Settings` |
 | 0x14 | NoteOn | `note:u8 velocity:u8` | Velocity 1–127 |
 | 0x15 | NoteOff | `note:u8` | |
-| 0x16 | AllNotesOff | — | Releases every held voice |
+| 0x16 | AllNotesOff | — | Releases every held voice, including notes held by the sustain pedal |
 | 0x17 | TestSound | `kind:u8` | 0 tone A4 (3 s), 1 C major 7 chord (3 s), 2 left-only sine (2 s), 3 right-only sine (2 s), 4 sweep 20 Hz–20 kHz (8 s). Sends `TestStarted` |
+| 0x18 | SetMidiOptions | `bend_range:u8 midi_channel:u8` | Pitch bend span each way in semitones (0–24, default 2) and the DIN channel that plays the synth (0 = all, 1–16). Sends `Settings` |
+| 0x19 | MidiInject | `status:u8 data1:u8 data2:u8` | Handles a channel message (status 0x80–0xEF, 7-bit data) exactly as if it came from the DIN input, including the `MidiMessage` echo. The GUI's on-screen wheels and pedal use it |
 | 0x20 | RecordStart | `duration_ms:u32 local_time:u32` | Records the mic to a new WAV on the SD card. `duration_ms` 0 records until `StopAudio` (max 12 h). `local_time` (host local time, seconds since 1970) sets the board clock, which names the file. Sends `RecordingStarted`, later `RecordingDone`. `NoCard` without a card |
 | 0x21 | PlayFile | `name:char[40]` | Plays a 16-bit 44.1 kHz mono or stereo WAV from `/recordings`, normalized if it has a peak chunk. Sends `PlaybackStarted`, later `PlaybackDone`. `NotFound`, or `BadRequest` for other formats |
 | 0x22 | DownloadFile | `name:char[40]` | Streams a WAV (any rate, downmixed to mono): `RecordingHeader`, the `RecordingChunk`s, then `RecordingEnd`. `Busy` while recording |
@@ -58,11 +60,11 @@ result, then the `Ack`.
 | Type | Name | Body |
 | --- | --- | --- |
 | 0x81 | Pong | `protocol_version:u32 uptime_ms:u32 power_sensor_found:u8 sample_rate:u32 sd_card_present:u8 voice_count:u8` |
-| 0x82 | Settings | `attack_ms:f32 release_ms:f32`, 3 × `ModSection` (carrier, FM, AM), 3 × `recording_name:char[40]` (loaded per column; empty = none), 3 × `recording_samples:u32`: 212 bytes |
-| 0x83 | Ack | `command:u8 status:u8`. Status: 0 ok, 1 busy, 2 (unused), 3 bad request, 4 failed, 5 unknown command, 6 no SD card, 7 file not found |
-| 0x84 | Telemetry | `uptime_ms:u32 power_valid:u8 bus_volts:f32 current_ma:f32 audio_cpu:f32 audio_cpu_max:f32 audio_memory:u16 audio_memory_max:u16 audio_mode:u8 recorded_samples:u32 playback_position:u32 target_samples:u32 mic_peak:f32 mic_rms:f32 voices_sounding:u8 voices_held:u8 analog_peak:f32`. `audio_mode`: 0 idle, 1 recording, 2 playing, 3 test sound. `target_samples` is the recording length limit (0 = until stopped) or the playing file's length. `mic_peak` and `analog_peak` (A0 input) are the highest peaks since the previous packet; the voice fields are bitmasks |
-| 0x85 | MidiMessage | `status:u8 data1:u8 data2:u8`: every channel message from the DIN input (`data2` is 0 for 1-byte messages) |
-| 0x86 | RecordingDone | `result:u8 samples:u32 peak:u16 rms:f32 minimum:i16 maximum:i16 dropped_blocks:u32 name:char[40]`. Result: 0 length reached, 1 stopped, 2 no mic data (file deleted), 3 card error (file kept up to the error). `dropped_blocks` counts 128-sample blocks lost because the card fell 3 s behind |
+| 0x82 | Settings | `attack_ms:f32 release_ms:f32`, 3 × `ModSection` (carrier, FM, AM), 3 × `recording_name:char[40]` (loaded per column; empty = none), 3 × `recording_samples:u32`, `bend_range:u8 midi_channel:u8`: 214 bytes |
+| 0x83 | Ack | `command:u8 status:u8`. Status: 0 ok, 1 busy, 2 (retired), 3 bad request, 4 failed, 5 unknown command, 6 no SD card, 7 file not found |
+| 0x84 | Telemetry | `uptime_ms:u32 power_valid:u8 bus_volts:f32 current_ma:f32 audio_cpu:f32 audio_cpu_max:f32 audio_memory:u16 audio_memory_max:u16 audio_mode:u8 recorded_samples:u32 playback_position:u32 target_samples:u32 mic_peak:f32 mic_rms:f32 voices_sounding:u8 voices_held:u8 analog_peak:f32 pitch_bend:i16 mod_wheel:u8 sustain:u8 loop_max_us:u32` (60 bytes). `audio_mode`: 0 idle, 1 recording, 2 playing, 3 test sound. `target_samples` is the recording length limit (0 = until stopped) or the playing file's length. `mic_peak` and `analog_peak` (A0 input) are the highest peaks since the previous packet; the voice fields are bitmasks (`voices_held` includes notes the sustain pedal holds). `pitch_bend` is −8192..8191, `mod_wheel` 0–127, `sustain` 1 while the pedal is down. `loop_max_us` is the longest pass of the firmware's main loop since the previous packet: how long a MIDI message can wait before it is handled |
+| 0x85 | MidiMessage | `status:u8 data1:u8 data2:u8`: every channel message from the DIN input or `MidiInject`, on any channel (`data2` is 0 for 1-byte messages) |
+| 0x86 | RecordingDone | `result:u8 samples:u32 peak:u16 rms:f32 minimum:i16 maximum:i16 dropped_blocks:u32 name:char[40]`. Result: 0 length reached, 1 stopped, 2 no mic data (file deleted), 3 card error (file kept up to the error). `dropped_blocks` counts audio blocks (64 samples) lost because the card fell 1.5 s behind |
 | 0x87 | PlaybackStarted | `gain:f32 samples:u32 name:char[40]` |
 | 0x88 | PlaybackDone | — |
 | 0x89 | RecordingHeader | `samples:u32 sample_rate:u32` |
@@ -82,6 +84,15 @@ result, then the `Ack`.
 The board only measures in the self-tests; the PASS/FAIL thresholds live in
 `host/teensy_protocol.py` (`judge_*` functions).
 
+## MIDI input
+
+The DIN input (and `MidiInject`) understands, on the channel set by
+`SetMidiOptions`: Note On/Off, pitch bend, CC1 mod wheel, CC64 sustain pedal
+(down at 64 and above), CC120 all sound off and CC123 all notes off (both
+release every note), and CC121 reset controllers (bend centered, mod wheel 0,
+pedal up). While the pedal is down, released keys keep sounding until it
+comes up; a key still held when the pedal comes up keeps sounding.
+
 ## ModSection (24 bytes)
 
 One column of the Carrier / FM / AM table, shared by `SetModulation` and `Settings`.
@@ -90,9 +101,9 @@ One column of the Carrier / FM / AM table, shared by `SetModulation` and `Settin
 |---|---|---|
 | enabled | u8 | Column on. A disabled carrier is silent; disabled FM/AM leave the carrier unmodulated |
 | shape | u8 | 0 DC, 1 sine, 2 square, 3 triangle, 4 ramp up, 5 ramp down, 6 noise (sample and hold), 7 pulse, 8 trapezium, 9 sine power, 10 recording (the column's loaded recording as one period; `BadRequest` until one is loaded), 11 microphone (live, boosted 8×), 12 analog input (live, A0; ±3.3 V at its network input = full scale). Live types ignore frequency, symmetry, and phase; a live carrier is not frequency modulated |
-| frequency_from_midi | u8 | 1: `frequency` is a ratio of the played note's pitch (0.0001–16) |
+| frequency_from_midi | u8 | 1: `frequency` is a ratio of the played note's pitch (0.0001–16), bent by the pitch wheel |
 | frequency | f32 | Hz (0.01–20000), or the ratio above |
-| level_from_velocity | u8 | 1: `level` is the maximum, scaled by key velocity as 0.1 + 0.9·(v/127)² |
+| level_source | u8 | 0: `level` as set. 1: `level` is the maximum, scaled by key velocity as 0.1 + 0.9·(v/127)². 2: `level` is the maximum, scaled by the mod wheel (CC1) as w/127 |
 | level | f32 | Carrier: peak volts, 0–2.97 (DAC full scale). FM: index 0–3. AM: index 0–1 |
 | offset | f32 | Carrier: volts, ±2.97. FM: −0.75 to 3. AM: −1 to 1 |
 | symmetry | f32 | 0–1: duty cycle, rise fraction, or shape warp |

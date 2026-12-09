@@ -248,9 +248,7 @@ AudioConnection micToRms(microphoneInput, 0, microphoneRms, 0);
 AudioConnection inputRightToLoopback(microphoneInput, 1, loopbackRightQueue, 0);
 
 void audioSetup() {
-  // Each voice holds up to 3 blocks during an update; 8 voices plus the
-  // record queue and mixers fit comfortably in 120.
-  AudioMemory(120);
+  AudioMemory(AUDIO_MEMORY_BLOCKS);
   for (int i = 0; i < VOICE_COUNT; ++i) {
     fmToCarrier[i].connect(voiceFm[i], 0, voiceCarriers[i], 0);
     shapeToCarrier[i].connect(carrierShape, 0, voiceCarriers[i], 1);

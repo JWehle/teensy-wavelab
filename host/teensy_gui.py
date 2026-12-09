@@ -1,4 +1,4 @@
-"""Desktop control panel for the Teensy synth board.
+"""Teensy Synth Lab: desktop control panel for the Teensy synth board.
 
 Run:  python host/teensy_gui.py
 Needs PyQt5, matplotlib, numpy, and pyserial.
@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
     QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy,
-    QSlider, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 import teensy_protocol as tp
@@ -102,17 +102,28 @@ def level_to_percent(level: float) -> int:
 
 
 class ThrottledSender:
-    """Sends only the latest value of a fast-moving control, at most every 40 ms."""
+    """Sends a fast-moving control's value at most every interval_ms: the first
+    change goes out at once, and the latest value once the interval ends."""
 
-    def __init__(self, send: Callable[[], None]):
+    def __init__(self, send: Callable[[], None], interval_ms: int = 40):
         self._send = send
+        self._pending = False
         self._timer = QTimer()
         self._timer.setSingleShot(True)
-        self._timer.setInterval(40)
-        self._timer.timeout.connect(send)
+        self._timer.setInterval(interval_ms)
+        self._timer.timeout.connect(self._timeout)
 
     def trigger(self) -> None:
-        if not self._timer.isActive():
+        if self._timer.isActive():
+            self._pending = True
+        else:
+            self._send()
+            self._timer.start()
+
+    def _timeout(self) -> None:
+        if self._pending:
+            self._pending = False
+            self._send()
             self._timer.start()
 
 
@@ -224,6 +235,11 @@ class PreviewFetcher:
     def download_end(self) -> None:
         if self.samples is not None:
             self.tab.preview_data_arrived(self.name, self.samples)
+        else:
+            self.download_failed()
+
+    def download_failed(self) -> None:
+        self.tab._fetching.discard(self.name)  # allow a later retry
 
 
 class VoiceLeds(QWidget):
@@ -283,8 +299,8 @@ class SynthTab(QWidget):
         self.release.valueChanged.connect(self._envelope_sender.trigger)
         sound_layout.addLayout(envelope)
         hint = QLabel("Frequency: type a value (440 Hz, 2 kHz) or pick MIDI to follow the key. "
-                      "Amplitude/Index: a value, or MIDI velocity to follow how hard the key is "
-                      "struck. FM index k bends the pitch up to ×(1+k); 8 voices share the "
+                      "Amplitude/Index: a value, or MIDI velocity / Mod wheel to scale it by how "
+                      "hard the key is struck or how far the wheel is up. FM index k bends the pitch up to ×(1+k); 8 voices share the "
                       "2.97 V output, so keep the carrier near 0.75 V for chords.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #8a909b")
@@ -348,6 +364,7 @@ class SynthTab(QWidget):
                         f"<span style='color:{HARDWARE_NOTE_COLOR.name()}'>■</span> MIDI keyboard")
         controls.addWidget(legend)
         piano_layout.addLayout(controls)
+        piano_layout.addLayout(self._midi_controls())
         self.piano = PianoWidget()
         self.piano.setFocusPolicy(Qt.ClickFocus)  # take typing keys back from the table
         self.piano.noteOn.connect(self.gui_note_on)
@@ -356,7 +373,7 @@ class SynthTab(QWidget):
         layout.addWidget(piano_box)
         self._shift_octave(0)
 
-        monitor = QGroupBox("MIDI monitor (DIN input)")
+        monitor = QGroupBox("MIDI monitor (DIN input and on-screen wheels)")
         monitor_layout = QVBoxLayout(monitor)
         self.midi_log = QPlainTextEdit()
         self.midi_log.setReadOnly(True)
@@ -367,6 +384,101 @@ class SynthTab(QWidget):
         clear.clicked.connect(self.midi_log.clear)
         monitor_layout.addWidget(clear, alignment=Qt.AlignRight)
         layout.addWidget(monitor, 1)
+        # A moving wheel sends hundreds of messages a second: add them to the
+        # log in batches.
+        self._midi_lines: List[str] = []
+        self._midi_log_timer = QTimer(self)
+        self._midi_log_timer.setSingleShot(True)
+        self._midi_log_timer.setInterval(50)
+        self._midi_log_timer.timeout.connect(self._flush_midi_log)
+
+    def _midi_controls(self) -> QHBoxLayout:
+        """Pitch bend and mod wheels, sustain pedal, and MIDI options."""
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Pitch bend"))
+        self.bend = QSlider(Qt.Horizontal)
+        self.bend.setRange(-8192, 8191)
+        self.bend.setFixedWidth(180)
+        self.bend.setPageStep(0)  # drag it: clicking the groove would leave it bent
+        self.bend.setToolTip("Drag it; it springs back to center when released, like a "
+                             "pitch wheel.")
+        self._bend_sender = ThrottledSender(
+            lambda: self._inject(0xE0, (self.bend.value() + 8192) & 0x7F,
+                                 (self.bend.value() + 8192) >> 7), 10)
+        self.bend.valueChanged.connect(self._bend_sender.trigger)
+        self.bend.sliderReleased.connect(lambda: self.bend.setValue(0))
+        row.addWidget(self.bend)
+        self.bend_label = QLabel()
+        self.bend_label.setMinimumWidth(70)
+        self.bend.valueChanged.connect(self._show_bend)
+        row.addWidget(self.bend_label)
+
+        row.addSpacing(12)
+        row.addWidget(QLabel("Mod wheel"))
+        self.mod_wheel = QSlider(Qt.Horizontal)
+        self.mod_wheel.setRange(0, 127)
+        self.mod_wheel.setFixedWidth(140)
+        self.mod_wheel.setToolTip("CC1. Scales any column whose Amplitude/Index is set to "
+                                  "'Mod wheel'.")
+        self._mod_sender = ThrottledSender(
+            lambda: self._inject(0xB0, 1, self.mod_wheel.value()), 10)
+        self.mod_wheel.valueChanged.connect(self._mod_sender.trigger)
+        row.addWidget(self.mod_wheel)
+        self.mod_label = QLabel("0")
+        self.mod_label.setMinimumWidth(28)
+        self.mod_wheel.valueChanged.connect(lambda v: self.mod_label.setText(str(v)))
+        row.addWidget(self.mod_label)
+
+        row.addSpacing(12)
+        self.sustain = QPushButton("Sustain pedal")
+        self.sustain.setCheckable(True)
+        self.sustain.setStyleSheet(f"QPushButton:checked {{ background: {ACCENT}; color: black; }}")
+        self.sustain.setToolTip("CC64. Lights up while a pedal on the MIDI keyboard is down, "
+                                "too. Hold the space bar for it while typing notes.")
+        self.sustain.toggled.connect(lambda down: self._inject(0xB0, 64, 127 if down else 0))
+        row.addWidget(self.sustain)
+
+        row.addStretch()
+        row.addWidget(QLabel("Bend range ±"))
+        self.bend_range = QSpinBox()
+        self.bend_range.setRange(0, 24)
+        self.bend_range.setValue(2)
+        self.bend_range.setSuffix(" st")
+        self.bend_range.setToolTip("Semitones the pitch wheel bends each way.")
+        row.addWidget(self.bend_range)
+        row.addWidget(QLabel("MIDI channel"))
+        self.midi_channel = QComboBox()
+        self.midi_channel.addItems(["All"] + [str(c) for c in range(1, 17)])
+        self.midi_channel.setToolTip("Which DIN MIDI channel plays the synth. The monitor "
+                                     "still shows every channel.")
+        row.addWidget(self.midi_channel)
+        self._options_sender = ThrottledSender(
+            lambda: self.app.send(Cmd.SET_MIDI_OPTIONS, bend_range=self.bend_range.value(),
+                                  midi_channel=self.midi_channel.currentIndex()))
+        self.bend_range.valueChanged.connect(self._options_sender.trigger)
+        self.midi_channel.currentIndexChanged.connect(self._options_sender.trigger)
+        self._show_bend(0)
+        return row
+
+    def _show_bend(self, value: int) -> None:
+        semitones = value / 8192 * self.bend_range.value()
+        self.bend_label.setText(f"{semitones:+.2f} st")
+
+    def _inject(self, kind: int, data1: int, data2: int) -> None:
+        """Sends an on-screen controller as a MIDI message on the synth's channel."""
+        channel = max(self.midi_channel.currentIndex(), 1) - 1
+        self.app.send(Cmd.MIDI_INJECT, status=kind | channel, data1=data1, data2=data2)
+
+    @staticmethod
+    def _set_quietly(widget: QWidget, setter: Callable[[], None]) -> None:
+        widget.blockSignals(True)
+        setter()
+        widget.blockSignals(False)
+
+    def _flush_midi_log(self) -> None:
+        if self._midi_lines:
+            self.midi_log.appendPlainText("\n".join(self._midi_lines))
+            self._midi_lines.clear()
 
     def _slider(self, grid: QGridLayout, row: int, name: str, low: int, high: int,
                 unit: str) -> QSlider:
@@ -396,6 +508,10 @@ class SynthTab(QWidget):
             widget.setValue(value)
             widget.blockSignals(False)
             widget.show_value(value)
+        self._set_quietly(self.bend_range, lambda: self.bend_range.setValue(s["bend_range"]))
+        self._set_quietly(self.midi_channel,
+                          lambda: self.midi_channel.setCurrentIndex(s["midi_channel"]))
+        self._show_bend(self.bend.value())
         self.modulation.apply(s["sections"])
         for section in s["sections"]:
             self._fetch_for_preview(section["recording_name"])
@@ -444,6 +560,8 @@ class SynthTab(QWidget):
         live = [name for name, s in zip(("carrier", "FM", "AM"), sections)
                 if s["enabled"] and s["shape"] in LIVE_SHAPES]
         note = (f"  ·  live {', '.join(live)} input not shown" if live else "")
+        if any(s["enabled"] and s["level_source"] == tp.LevelSource.MOD_WHEEL for s in sections):
+            note += "  ·  mod wheel fully up"
         self.preview_label.setText(
             f"One voice playing {tp.note_name(self.preview_note)} at velocity "
             f"{self.preview_velocity} (last key played), before the envelope{note}")
@@ -460,6 +578,10 @@ class SynthTab(QWidget):
         self.app.send(Cmd.NOTE_OFF, note=note)
 
     def key_event(self, event: QKeyEvent, pressed: bool) -> bool:
+        if event.key() == Qt.Key_Space:
+            if not event.isAutoRepeat():
+                self.sustain.setChecked(pressed)
+            return True
         offset = KEYBOARD_NOTES.get(event.key())
         if offset is None or event.isAutoRepeat():
             return offset is not None
@@ -475,14 +597,34 @@ class SynthTab(QWidget):
     def midi_message(self, e: Dict) -> None:
         status, d1, d2 = e["status"], e["data1"], e["data2"]
         kind = status & 0xF0
+        channel = self.midi_channel.currentIndex()
+        ours = channel == 0 or (status & 0x0F) == channel - 1
         if kind == 0x90 and d2 > 0:
             self.piano.hardware_notes.add(d1)
+            self.piano.update()
             self.set_preview_note(d1, d2)
         elif kind in (0x80, 0x90):
             self.piano.hardware_notes.discard(d1)
-        self.piano.update()
-        self.midi_log.appendPlainText(f"{time.strftime('%H:%M:%S')}  "
-                                      f"{tp.describe_midi(status, d1, d2)}")
+            self.piano.update()
+        elif ours and kind == 0xE0 and not self.bend.isSliderDown():
+            value = (d2 << 7 | d1) - 8192
+            self._set_quietly(self.bend, lambda: self.bend.setValue(value))
+            self._show_bend(value)
+        elif ours and kind == 0xB0 and d1 == 1 and not self.mod_wheel.isSliderDown():
+            self._set_quietly(self.mod_wheel, lambda: self.mod_wheel.setValue(d2))
+            self.mod_label.setText(str(d2))
+        elif ours and kind == 0xB0 and d1 == 64:
+            self._set_quietly(self.sustain, lambda: self.sustain.setChecked(d2 >= 64))
+        elif ours and kind == 0xB0 and d1 == 121:
+            for widget, value in ((self.bend, 0), (self.mod_wheel, 0)):
+                self._set_quietly(widget, lambda w=widget, v=value: w.setValue(v))
+            self._set_quietly(self.sustain, lambda: self.sustain.setChecked(False))
+            self._show_bend(0)
+            self.mod_label.setText("0")
+        self._midi_lines.append(f"{time.strftime('%H:%M:%S')}  "
+                                f"{tp.describe_midi(status, d1, d2)}")
+        if not self._midi_log_timer.isActive():
+            self._midi_log_timer.start()
 
 
 class RecorderTab(QWidget):
@@ -772,6 +914,11 @@ class RecorderTab(QWidget):
             if self._download_received % 65536 < len(chunk):
                 self.progress.setValue(int(100 * self._download_received /
                                            max(1, len(self._download))))
+
+    def download_failed(self) -> None:
+        self._download = None
+        self._save_after_download = False
+        self.progress.setFormat("download failed")
 
     def download_end(self) -> None:
         if self._download is None:
@@ -1085,7 +1232,7 @@ class DiagnosticsTab(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Teensy Synth Control")
+        self.setWindowTitle("Teensy Synth Lab")
         self.resize(1150, 820)
         self.link: Optional[tp.TeensyLink] = None
         self.pong: Dict = {}
@@ -1181,6 +1328,8 @@ class MainWindow(QMainWindow):
             pass
         self.link.close()
         self.link = None
+        for _, handler in self._downloads:
+            handler.download_failed()
         self._downloads.clear()
         self._download_active = False
         self.tabs.setEnabled(False)
@@ -1204,7 +1353,8 @@ class MainWindow(QMainWindow):
 
     def request_download(self, name: str, handler) -> None:
         """Streams a file from the SD card to handler.download_header(fields, name),
-        download_chunk(offset, raw), and download_end()."""
+        download_chunk(offset, raw), and download_end(); or download_failed() if
+        the board refuses it or the link drops."""
         self._downloads.append((name, handler))
         self._start_next_download()
 
@@ -1245,6 +1395,7 @@ class MainWindow(QMainWindow):
             self.audio_status.setText(
                 f"audio CPU {e['audio_cpu']:.1f}% (max {e['audio_cpu_max']:.1f}%)   "
                 f"memory {e['audio_memory']}/120 (max {e['audio_memory_max']})   "
+                f"loop max {e['loop_max_us'] / 1000:.1f} ms   "
                 f"uptime {e['uptime_ms'] / 1000:.0f} s")
         elif kind == Evt.MIDI_MESSAGE:
             self.synth.midi_message(e.fields)
@@ -1312,6 +1463,9 @@ class MainWindow(QMainWindow):
     def handle_ack(self, command: int, status: int) -> None:
         self.diagnostics.finish(command, status)
         if command == Cmd.DOWNLOAD_FILE and status != Status.OK:
+            handler = self._download_handler()
+            if handler:
+                handler.download_failed()
             self._finish_download()
         if status == Status.OK:
             return
@@ -1321,13 +1475,12 @@ class MainWindow(QMainWindow):
             name = f"command 0x{command:02X}"
         reason = {
             Status.BUSY: "busy — wait for the current recording, playback, or test sound",
-            Status.NO_RECORDING: "no recording yet — record first",
             Status.NO_CARD: "no SD card — insert one in the Teensy's built-in slot",
             Status.NOT_FOUND: "file not found on the SD card",
             Status.BAD_REQUEST: "rejected (value out of range, or not a 16-bit 44.1 kHz WAV)",
             Status.FAILED: "failed",
             Status.UNKNOWN_COMMAND: "not supported by this firmware",
-        }.get(Status(status), Status(status).name)
+        }.get(status, f"status {status}")
         self.statusBar().showMessage(f"{name}: {reason}", 6000)
 
     # ----- keyboard piano -----

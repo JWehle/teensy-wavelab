@@ -28,6 +28,14 @@ enum class Shape : uint8_t {
 constexpr uint8_t SHAPE_COUNT = 13;
 
 enum class Section : uint8_t { Carrier = 0, Fm = 1, Am = 2 };
+
+// What scales a column's Amplitude/Index.
+enum class LevelSource : uint8_t {
+  Fixed = 0,     // the value as set
+  Velocity = 1,  // the value is the maximum, scaled by key velocity
+  ModWheel = 2,  // the value is the maximum, scaled by the mod wheel (CC1)
+};
+constexpr uint8_t LEVEL_SOURCE_COUNT = 3;
 constexpr uint8_t SECTION_COUNT = 3;
 
 // One column of the modulation table.
@@ -36,7 +44,7 @@ struct ModSection {
   Shape shape;
   bool frequencyFromMidi;   // true: frequency is a ratio of the MIDI note's pitch
   float frequency;          // Hz, or the ratio when frequencyFromMidi
-  bool levelFromVelocity;   // true: level is the maximum, scaled by key velocity
+  LevelSource levelSource;
   float level;              // carrier: peak volts; FM/AM: index (1.0 = 100 %)
   float offset;             // carrier: volts; FM/AM: fraction (1.0 = 100 %)
   float symmetry;           // 0..1
@@ -49,12 +57,31 @@ struct SynthSettings {
   float releaseMs;
   char recordingNames[SECTION_COUNT][protocol::NAME_LENGTH];  // "" = none loaded
   uint32_t recordingSamples[SECTION_COUNT];
+  uint8_t bendRangeSemitones;  // pitch bend wheel span each way, 0..24
+  uint8_t midiChannel;         // 0 = all channels (omni), 1..16
+};
+
+// Live MIDI controller state.
+struct MidiControls {
+  int16_t pitchBend;  // -8192..8191
+  uint8_t modWheel;   // 0..127
+  bool sustain;       // pedal down (CC64 >= 64)
 };
 
 void synthSetup();
+// Call from loop(): stops the oscillators of voices that have gone silent.
+void synthService();
 void synthNoteOn(uint8_t note, uint8_t velocity);
 void synthNoteOff(uint8_t note);
+// Releases every note, including notes held by the sustain pedal.
 void synthAllNotesOff();
+void synthPitchBend(int16_t value);  // -8192..8191
+void synthModWheel(uint8_t value);   // 0..127
+void synthSustain(bool down);
+// Centers pitch bend, zeroes the mod wheel, and lifts the sustain pedal.
+void synthResetControllers();
+const MidiControls &synthMidiControls();
+bool synthSetMidiOptions(uint8_t bendRangeSemitones, uint8_t midiChannel);
 // Returns false (and changes nothing) if a value is out of range.
 bool synthSetSection(Section section, const ModSection &value);
 // Loads a recording (at most 1 s) from the SD card for a column's Recording

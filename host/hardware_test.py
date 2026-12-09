@@ -1,0 +1,387 @@
+"""Hardware regression test for Teensy Synth Lab.
+
+Runs against the connected board (close the GUI first: it holds the port) and
+prints PASS/FAIL for each check plus audio CPU and loop timing figures:
+
+    python host/hardware_test.py [--port COM6] [--skip-sd]
+
+It records two short clips from the microphone to the SD card and deletes
+them afterwards. Don't play the MIDI keyboard while it runs: the voice checks
+count sounding voices.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import math
+import queue
+import sys
+import time
+from typing import Callable, Dict, List, Optional
+
+import teensy_protocol as tp
+from teensy_protocol import Cmd, Evt, Status
+
+
+class Tester:
+    def __init__(self, link: tp.TeensyLink):
+        self.link = link
+        self.failures: List[str] = []
+        self.count = 0
+
+    # ----- plumbing -----
+
+    def collect(self, seconds: float, until: Optional[Callable[[tp.Event], bool]] = None
+                ) -> List[tp.Event]:
+        """Events for a fixed time (telemetry never goes quiet), or until one matches."""
+        events: List[tp.Event] = []
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            try:
+                event = self.link.queue.get(timeout=max(0.005, end - time.monotonic()))
+            except queue.Empty:
+                continue
+            events.append(event)
+            if until and until(event):
+                break
+        return events
+
+    def command(self, command: Cmd, wait: float = 0.5, **values) -> List[tp.Event]:
+        """Sends a command and returns events up to and including its Ack."""
+        self.link.send(command, **values)
+        return self.collect(wait, lambda e: e.type == Evt.ACK and e["command"] == command)
+
+    @staticmethod
+    def status(events: List[tp.Event], command: Cmd) -> Optional[int]:
+        for e in events:
+            if e.type == Evt.ACK and e["command"] == command:
+                return e["status"]
+        return None
+
+    def check(self, name: str, ok: bool, detail: str = "") -> bool:
+        self.count += 1
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
+        if not ok:
+            self.failures.append(name)
+        return ok
+
+    def telemetry(self, seconds: float = 0.35) -> Dict:
+        self.link.send(Cmd.SET_TELEMETRY, period_ms=50)
+        samples = [e.fields for e in self.collect(seconds) if e.type == Evt.TELEMETRY]
+        return samples[-1] if samples else {}
+
+    def inject(self, status: int, data1: int, data2: int) -> None:
+        self.link.send(Cmd.MIDI_INJECT, status=status, data1=data1, data2=data2)
+
+    def section(self, index: int, **overrides) -> List[tp.Event]:
+        values = dict(enabled=1, shape=tp.Shape.SINE, frequency_from_midi=0, frequency=5.0,
+                      level_source=tp.LevelSource.FIXED, level=0.02, offset=0.0,
+                      symmetry=0.5, phase_degrees=0.0)
+        values.update(overrides)
+        return self.command(Cmd.SET_MODULATION, section=index, **values)
+
+    def default_patch(self) -> None:
+        self.section(0, shape=tp.Shape.SQUARE, frequency_from_midi=1, frequency=1.0,
+                     level_source=tp.LevelSource.VELOCITY, level=0.75)
+        self.section(1, enabled=0)
+        self.section(2, enabled=0, frequency=6.0, level=0.3)
+        self.command(Cmd.SET_ENVELOPE, attack_ms=5.0, release_ms=30.0)
+        self.command(Cmd.SET_MIDI_OPTIONS, bend_range=2, midi_channel=0)
+
+    def quiet(self) -> None:
+        self.link.send(Cmd.STOP_AUDIO)
+        self.inject(0xB0, 121, 0)
+        self.collect(0.3)
+
+    # ----- tests -----
+
+    def basics(self) -> None:
+        print("Link and settings")
+        events = self.command(Cmd.PING)
+        pong = next((e for e in events if e.type == Evt.PONG), None)
+        self.check("pong received", pong is not None)
+        if pong:
+            self.check("protocol version matches", pong["protocol_version"] == tp.PROTOCOL_VERSION,
+                       f"board {pong['protocol_version']}, host {tp.PROTOCOL_VERSION}")
+            self.check("8 voices at 44.1 kHz",
+                       pong["voice_count"] == 8 and pong["sample_rate"] == 44100)
+        events = self.command(Cmd.GET_SETTINGS)
+        self.check("settings decode", any(e.type == Evt.SETTINGS for e in events))
+        self.link.serial.write(tp.cobs_encode(bytes([0x7E])) + b"\0")
+        events = self.collect(0.5, lambda e: e.type == Evt.ACK and e["command"] == 0x7E)
+        self.check("unknown command reported",
+                   self.status(events, 0x7E) == Status.UNKNOWN_COMMAND)
+        events = self.command(Cmd.NOTE_ON, note=200, velocity=100)
+        self.check("note 200 rejected", self.status(events, Cmd.NOTE_ON) == Status.BAD_REQUEST)
+        events = self.section(1, level=99.0)
+        self.check("FM index 9900 % rejected",
+                   self.status(events, Cmd.SET_MODULATION) == Status.BAD_REQUEST)
+        events = self.section(1, level_source=3)
+        self.check("level source 3 rejected",
+                   self.status(events, Cmd.SET_MODULATION) == Status.BAD_REQUEST)
+        events = self.command(Cmd.SET_ENVELOPE, attack_ms=float("nan"), release_ms=10.0)
+        self.check("NaN attack rejected", self.status(events, Cmd.SET_ENVELOPE) == Status.BAD_REQUEST)
+
+    def voices(self) -> None:
+        print("Voices")
+        self.quiet()
+        for n in range(8):
+            self.link.send(Cmd.NOTE_ON, note=48 + 3 * n, velocity=90)
+        t = self.telemetry()
+        self.check("8 notes sound 8 voices", t.get("voices_sounding") == 0xFF,
+                   f"mask {t.get('voices_sounding', 0):08b}")
+        self.link.send(Cmd.NOTE_ON, note=90, velocity=90)
+        t = self.telemetry()
+        self.check("9th note steals a voice", t.get("voices_held") == 0xFF)
+        self.link.send(Cmd.ALL_NOTES_OFF)
+        time.sleep(0.15)
+        t = self.telemetry()
+        self.check("all notes off releases and fades", t.get("voices_sounding") == 0,
+                   f"mask {t.get('voices_sounding', 0):08b}")
+
+    def midi_controls(self) -> None:
+        print("MIDI controls (injected)")
+        self.quiet()
+        self.inject(0x90, 60, 100)
+        self.inject(0xB0, 64, 127)
+        self.inject(0x80, 60, 0)
+        t = self.telemetry()
+        self.check("sustain holds a released key", t.get("sustain") == 1 and t.get("voices_held"))
+        self.inject(0xB0, 64, 0)
+        t = self.telemetry()
+        self.check("pedal up releases it", t.get("sustain") == 0 and t.get("voices_held") == 0)
+        self.inject(0xB0, 64, 127)
+        self.inject(0x90, 62, 100)
+        self.inject(0xB0, 64, 0)
+        t = self.telemetry()
+        self.check("key still down survives pedal up", bool(t.get("voices_held")))
+        self.inject(0x80, 62, 0)
+        self.inject(0xB0, 64, 127)
+        for _ in range(5):
+            self.inject(0x90, 64, 100)
+            self.inject(0x80, 64, 0)
+        t = self.telemetry()
+        self.check("repeated note under pedal reuses one voice",
+                   bin(t.get("voices_held", 0)).count("1") == 1)
+        self.inject(0xB0, 123, 0)
+        t = self.telemetry()
+        self.check("CC123 releases sustained notes", t.get("voices_held") == 0)
+        self.inject(0xE0, 0x7F, 0x7F)
+        self.inject(0xB0, 1, 99)
+        t = self.telemetry()
+        self.check("pitch bend and mod wheel read back",
+                   t.get("pitch_bend") == 8191 and t.get("mod_wheel") == 99)
+        self.inject(0xB0, 121, 0)
+        t = self.telemetry()
+        self.check("CC121 resets controllers", (t.get("pitch_bend"), t.get("mod_wheel"),
+                                                t.get("sustain")) == (0, 0, 0))
+        self.command(Cmd.SET_MIDI_OPTIONS, bend_range=12, midi_channel=3)
+        self.inject(0x90, 60, 100)
+        t = self.telemetry()
+        self.check("channel 3 ignores channel 1", t.get("voices_held") == 0)
+        self.inject(0x92, 60, 100)
+        t = self.telemetry()
+        self.check("channel 3 plays channel 3", bool(t.get("voices_held")))
+        self.inject(0x82, 60, 0)
+        events = self.command(Cmd.SET_MIDI_OPTIONS, bend_range=25, midi_channel=0)
+        self.check("bend range 25 rejected",
+                   self.status(events, Cmd.SET_MIDI_OPTIONS) == Status.BAD_REQUEST)
+        events = self.command(Cmd.MIDI_INJECT, status=0xF0, data1=0, data2=0)
+        self.check("system message inject rejected",
+                   self.status(events, Cmd.MIDI_INJECT) == Status.BAD_REQUEST)
+        self.command(Cmd.SET_MIDI_OPTIONS, bend_range=2, midi_channel=0)
+        events = self.section(1, level_source=tp.LevelSource.MOD_WHEEL, level=0.03, frequency=6.0)
+        settings = next((e for e in events if e.type == Evt.SETTINGS), None)
+        self.check("mod-wheel FM column accepted",
+                   settings is not None and settings["sections"][1]["level_source"] == 2)
+        self.section(1, enabled=0)
+
+    def performance(self) -> None:
+        print("Performance")
+        self.quiet()
+
+        def measure(label: str, seconds: float = 1.2) -> Dict:
+            self.link.send(Cmd.SET_TELEMETRY, period_ms=100)  # also resets the maxima
+            self.collect(0.25)
+            self.link.send(Cmd.SET_TELEMETRY, period_ms=100)
+            samples = [e.fields for e in self.collect(seconds) if e.type == Evt.TELEMETRY]
+            result = {"cpu": max(s["audio_cpu_max"] for s in samples),
+                      "memory": max(s["audio_memory_max"] for s in samples),
+                      "loop": max(s["loop_max_us"] for s in samples)}
+            print(f"        {label:32s} CPU max {result['cpu']:5.1f} %   blocks max "
+                  f"{result['memory']:3d}   loop max {result['loop'] / 1000:.2f} ms")
+            return result
+
+        idle = measure("idle")
+        self.check("idle audio CPU under 5 %", idle["cpu"] < 5.0)
+        for n in range(8):
+            self.link.send(Cmd.NOTE_ON, note=48 + 3 * n, velocity=90)
+        self.section(1)
+        self.section(2, frequency=6.0, level=0.3)
+        busy = measure("8 voices, FM + AM")
+        self.check("8-voice audio CPU under 30 %", busy["cpu"] < 30.0)
+        self.check("audio blocks under half the pool", busy["memory"] < 60)
+        # A wheel moving flat out while 8 voices play.
+        start = time.monotonic()
+        i = 0
+        while time.monotonic() - start < 1.0:
+            bend = int(8192 + 8000 * math.sin(i / 15))
+            self.inject(0xE0, bend & 0x7F, bend >> 7)
+            self.inject(0xB0, 1, i % 128)
+            i += 1
+            if i % 20 == 0:
+                time.sleep(0.001)
+        swept = measure(f"same, after {2 * i} wheel messages")
+        self.check("loop stays under 2 ms", swept["loop"] < 2000)
+        self.link.send(Cmd.ALL_NOTES_OFF)
+        self.section(1, enabled=0)
+        self.section(2, enabled=0, frequency=6.0, level=0.3)
+        self.inject(0xB0, 121, 0)
+
+    def record(self, ms: int) -> Optional[Dict]:
+        local = calendar.timegm(time.localtime())
+        self.link.send(Cmd.RECORD_START, duration_ms=ms, local_time=local)
+        events = self.collect(ms / 1000 + 4, lambda e: e.type == Evt.RECORDING_DONE)
+        done = next((e for e in events if e.type == Evt.RECORDING_DONE), None)
+        return done.fields if done else None
+
+    def sd_card(self) -> None:
+        print("SD card")
+        self.quiet()
+        events = self.command(Cmd.PING)
+        pong = next((e for e in events if e.type == Evt.PONG), None)
+        if not (pong and pong["sd_card_present"]):
+            self.check("SD card present", False)
+            return
+        made: List[str] = []
+        try:
+            done = self.record(2000)
+            if not self.check("2 s recording finishes", done is not None):
+                return
+            made.append(done["name"])
+            self.check("2 s recording has 88200 samples", done["samples"] == 88200,
+                       str(done["samples"]))
+            self.check("no blocks dropped", done["dropped_blocks"] == 0,
+                       str(done["dropped_blocks"]))
+            self.check("result is length reached",
+                       done["result"] == tp.RecordingResult.LENGTH_REACHED)
+            self.check("microphone data present", done["peak"] > 0, f"peak {done['peak']}")
+
+            self.link.send(Cmd.RECORD_START, duration_ms=0,
+                           local_time=calendar.timegm(time.localtime()) + 2)
+            time.sleep(1.0)
+            self.link.send(Cmd.STOP_AUDIO)
+            events = self.collect(3, lambda e: e.type == Evt.RECORDING_DONE)
+            stopped = next((e for e in events if e.type == Evt.RECORDING_DONE), None)
+            if self.check("open-ended recording stops", stopped is not None):
+                made.append(stopped["name"])
+                self.check("stopped near 1 s", 30000 < stopped["samples"] < 70000,
+                           f"{stopped['samples'] / 44100:.2f} s")
+
+            self.link.send(Cmd.LIST_RECORDINGS)
+            events = self.collect(5, lambda e: e.type == Evt.RECORDING_LIST_END)
+            names = [e["name"] for e in events if e.type == Evt.RECORDING_ENTRY]
+            self.check("list shows the new files", all(n in names for n in made))
+
+            self.link.send(Cmd.PLAY_FILE, name=made[0])
+            events = self.collect(4, lambda e: e.type == Evt.PLAYBACK_DONE)
+            self.check("playback starts and finishes",
+                       any(e.type == Evt.PLAYBACK_STARTED for e in events)
+                       and any(e.type == Evt.PLAYBACK_DONE for e in events))
+
+            self.link.send(Cmd.DOWNLOAD_FILE, name=made[0])
+            events = self.collect(6, lambda e: e.type == Evt.RECORDING_END)
+            received = sum(len(e.raw) // 2 for e in events if e.type == Evt.RECORDING_CHUNK)
+            self.check("download delivers every sample", received == 88200, str(received))
+
+            if len(made) > 1:
+                events = self.command(Cmd.LOAD_SECTION_RECORDING, wait=3, section=0, name=made[1])
+                self.check("≤1 s recording loads into the carrier",
+                           self.status(events, Cmd.LOAD_SECTION_RECORDING) == Status.OK)
+                events = self.section(0, shape=tp.Shape.RECORDING, frequency=1.0,
+                                      frequency_from_midi=1, level=0.75,
+                                      level_source=tp.LevelSource.VELOCITY)
+                self.check("Recording type accepted",
+                           self.status(events, Cmd.SET_MODULATION) == Status.OK)
+                self.link.send(Cmd.NOTE_ON, note=60, velocity=100)
+                t = self.telemetry()
+                self.check("Recording carrier plays", bool(t.get("voices_sounding")))
+                self.link.send(Cmd.ALL_NOTES_OFF)
+                events = self.command(Cmd.LOAD_SECTION_RECORDING, wait=3, section=0,
+                                      name=made[0])
+                self.check("2 s recording refused for the Recording type",
+                           self.status(events, Cmd.LOAD_SECTION_RECORDING) != Status.OK)
+        finally:
+            self.default_patch()
+            for name in made:
+                self.command(Cmd.DELETE_RECORDING, wait=2, name=name)
+            events = self.command(Cmd.DELETE_RECORDING, name="no_such_file.wav")
+            self.check("deleting a missing file reports not found",
+                       self.status(events, Cmd.DELETE_RECORDING) == Status.NOT_FOUND)
+
+    def live_inputs(self) -> None:
+        print("Live inputs")
+        self.quiet()
+        for shape, label in ((tp.Shape.MICROPHONE, "microphone"),
+                             (tp.Shape.ANALOG_IN, "analog in")):
+            events = self.section(0, shape=shape, frequency_from_midi=1, frequency=1.0, level=0.5)
+            self.check(f"{label} carrier accepted",
+                       self.status(events, Cmd.SET_MODULATION) == Status.OK)
+            for n in range(8):
+                self.link.send(Cmd.NOTE_ON, note=60 + n, velocity=90)
+            t = self.telemetry()
+            self.check(f"{label}: 8 voices sound", t.get("voices_sounding") == 0xFF)
+            self.link.send(Cmd.ALL_NOTES_OFF)
+            self.collect(0.1)
+        self.default_patch()
+
+    def dac(self) -> None:
+        print("DAC current test")
+        self.quiet()
+        self.link.send(Cmd.DAC_TEST)
+        events = self.collect(6, lambda e: e.type == Evt.DAC_TEST_RESULT)
+        result = next((e for e in events if e.type == Evt.DAC_TEST_RESULT), None)
+        if self.check("DAC test result received", result is not None):
+            verdict = tp.judge_dac_test(result.fields)
+            self.check("DAC verdict", verdict.passed, "; ".join(
+                line.strip() for line in verdict.lines if line.startswith("FAIL")))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--port", help="serial port (default: auto-detect)")
+    parser.add_argument("--skip-sd", action="store_true", help="skip the SD card tests")
+    args = parser.parse_args()
+    link = tp.TeensyLink.open(args.port)
+    tester = Tester(link)
+    try:
+        link.send(Cmd.SET_TELEMETRY, period_ms=0)
+        tester.collect(0.3)
+        tester.default_patch()
+        tester.basics()
+        tester.voices()
+        tester.midi_controls()
+        tester.performance()
+        tester.live_inputs()
+        if not args.skip_sd:
+            tester.sd_card()
+        tester.dac()
+    finally:
+        tester.quiet()
+        tester.default_patch()
+        link.send(Cmd.SET_TELEMETRY, period_ms=0)
+        time.sleep(0.1)
+        link.close()
+    print()
+    if tester.failures:
+        print(f"{len(tester.failures)} of {tester.count} checks FAILED:")
+        for name in tester.failures:
+            print(f"  - {name}")
+        return 1
+    print(f"All {tester.count} checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

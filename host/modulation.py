@@ -7,8 +7,10 @@ Values follow the firmware (src/synth.cpp):
            falls by the same interval at its trough. Offset shifts the pitch
            by (1 + offset).
   AM       index k (0..100 %): gain = (1 + offset + k*m) / (1 + |offset| + k).
-Frequency may follow the MIDI note (times a ratio), and amplitude/index may
-follow key velocity (the value is then the maximum, reached at velocity 127).
+Frequency may follow the MIDI note (times a ratio, and bent by the pitch
+wheel), and amplitude/index may follow key velocity or the mod wheel (the
+value is then the maximum, reached at velocity 127 or with the wheel fully
+up). The preview assumes the mod wheel fully up and the pitch wheel centered.
 
 The Recording type plays a recording from the SD card (at most 1 s) as one
 period of the waveform: at a frequency of 1 / its length it plays at its own
@@ -60,9 +62,11 @@ FREQUENCY_PRESETS = {
 }
 LEVEL_PRESETS = {
     tp.Section.CARRIER: ["MIDI velocity · 0.75 V max", "MIDI velocity · 2.97 V max",
-                         "0.25 V", "0.75 V", "1 V", "2.97 V"],
-    tp.Section.FM: ["MIDI velocity · 50 % max", "1 %", "2 %", "10 %", "50 %", "100 %"],
-    tp.Section.AM: ["MIDI velocity · 100 % max", "10 %", "30 %", "50 %", "100 %"],
+                         "Mod wheel · 0.75 V max", "0.25 V", "0.75 V", "1 V", "2.97 V"],
+    tp.Section.FM: ["MIDI velocity · 50 % max", "Mod wheel · 3 % max", "Mod wheel · 50 % max",
+                    "1 %", "2 %", "10 %", "50 %", "100 %"],
+    tp.Section.AM: ["MIDI velocity · 100 % max", "Mod wheel · 100 % max",
+                    "10 %", "30 %", "50 %", "100 %"],
 }
 
 
@@ -105,21 +109,27 @@ def parse_period(text: str) -> Optional[float]:
     return value
 
 
-def parse_level(text: str, section: tp.Section) -> Optional[Tuple[bool, float]]:
-    """'0.5 V', '200 mV', '10 %', 'MIDI velocity · 1 V max' -> (from_velocity, level)."""
+def parse_level(text: str, section: tp.Section
+                ) -> Optional[Tuple[tp.LevelSource, Optional[float]]]:
+    """'0.5 V', '200 mV', '10 %', 'MIDI velocity · 1 V max', 'mod wheel · 5 % max'
+    -> (source, level). The level is None for a bare 'velocity' or 'mod wheel'."""
     lowered = text.strip().lower()
-    from_velocity = "vel" in lowered or lowered.startswith("midi")
+    if "mod" in lowered or "wheel" in lowered:
+        source = tp.LevelSource.MOD_WHEEL
+    elif "vel" in lowered or lowered.startswith("midi"):
+        source = tp.LevelSource.VELOCITY
+    else:
+        source = tp.LevelSource.FIXED
     value = _first_number(lowered)
     if value is None:
-        if not from_velocity:
+        if source == tp.LevelSource.FIXED:
             return None
-        value = None
     elif section == tp.Section.CARRIER:
         if "mv" in lowered:
             value /= 1000
     else:
         value /= 100  # percent
-    return from_velocity, value
+    return source, value
 
 
 def format_frequency(from_midi: bool, value: float) -> str:
@@ -138,12 +148,16 @@ def format_period(seconds: float) -> str:
     return f"{seconds * 1e6:.4g} µs"
 
 
-def format_level(section: tp.Section, from_velocity: bool, value: float) -> str:
+def format_level(section: tp.Section, source: int, value: float) -> str:
     if section == tp.Section.CARRIER:
         amount = f"{value:.3g} V"
     else:
         amount = f"{value * 100:.3g} %"
-    return f"MIDI velocity · {amount} max" if from_velocity else amount
+    if source == tp.LevelSource.VELOCITY:
+        return f"MIDI velocity · {amount} max"
+    if source == tp.LevelSource.MOD_WHEEL:
+        return f"Mod wheel · {amount} max"
+    return amount
 
 
 # ----------------------------------------------------------- waveforms -----
@@ -198,7 +212,8 @@ def shape_wave(shape: int, phase: np.ndarray, symmetry: float,
 
 
 def section_level(s: Dict, velocity: int) -> float:
-    if not s["level_from_velocity"]:
+    """The preview's level: velocity as played, the mod wheel fully up."""
+    if s["level_source"] != tp.LevelSource.VELOCITY:
         return s["level"]
     n = velocity / 127
     return s["level"] * (MIN_VELOCITY_GAIN + (1 - MIN_VELOCITY_GAIN) * n * n)
@@ -291,13 +306,13 @@ class ModulationTable(QWidget):
         super().__init__()
         self.values: List[Dict] = [
             {"enabled": 1, "shape": 2, "frequency_from_midi": 1, "frequency": 1.0,
-             "level_from_velocity": 1, "level": 0.75, "offset": 0.0, "symmetry": 0.5,
+             "level_source": tp.LevelSource.VELOCITY, "level": 0.75, "offset": 0.0, "symmetry": 0.5,
              "phase_degrees": 0.0},
             {"enabled": 0, "shape": 1, "frequency_from_midi": 0, "frequency": 5.0,
-             "level_from_velocity": 0, "level": 0.02, "offset": 0.0, "symmetry": 0.5,
+             "level_source": tp.LevelSource.FIXED, "level": 0.02, "offset": 0.0, "symmetry": 0.5,
              "phase_degrees": 0.0},
             {"enabled": 0, "shape": 1, "frequency_from_midi": 0, "frequency": 6.0,
-             "level_from_velocity": 0, "level": 0.3, "offset": 0.0, "symmetry": 0.5,
+             "level_source": tp.LevelSource.FIXED, "level": 0.3, "offset": 0.0, "symmetry": 0.5,
              "phase_degrees": 0.0},
         ]
         for v in self.values:
@@ -367,11 +382,14 @@ class ModulationTable(QWidget):
 
             level = self._editable_combo(LEVEL_PRESETS[section])
             if section == tp.Section.CARRIER:
-                level.setToolTip("Peak volts (DAC full scale is 2.97 V), or 'MIDI velocity' to "
-                                 "scale up to that peak by how hard the key is struck.")
+                level.setToolTip("Peak volts (DAC full scale is 2.97 V), or 'MIDI velocity' / "
+                                 "'Mod wheel' to scale up to that peak by how hard the key "
+                                 "is struck or how far the mod wheel is up.")
             else:
-                level.setToolTip("Modulation index in %, or 'MIDI velocity' to scale up to "
-                                 "that index by how hard the key is struck.")
+                level.setToolTip("Modulation index in %, or 'MIDI velocity' / 'Mod wheel' to "
+                                 "scale up to that index by how hard the key is struck or "
+                                 "how far the mod wheel is up (e.g. 'Mod wheel · 3 % max' "
+                                 "on a 6 Hz sine FM for vibrato).")
             self._on_commit(level, lambda c=col: self._commit_level(c))
             self.level_boxes.append(level)
 
@@ -473,11 +491,11 @@ class ModulationTable(QWidget):
         if parsed is None:
             self.refresh(col)
             return
-        from_velocity, value = parsed
+        source, value = parsed
         if value is None:
             value = self.values[col]["level"]
         value = float(np.clip(value, 0, LIMITS[section][0]))
-        self._set(col, level_from_velocity=int(from_velocity), level=value)
+        self._set(col, level_source=int(source), level=value)
         self.refresh(col)
 
     def _choose_shape(self, col: int, shape: int) -> None:
@@ -574,7 +592,7 @@ class ModulationTable(QWidget):
             else:
                 period.setText(format_period(1 / v["frequency"]))
             self.level_boxes[col].setEditText(
-                format_level(section, bool(v["level_from_velocity"]), v["level"]))
+                format_level(section, v["level_source"], v["level"]))
             self.offset_spins[col].setValue(v["offset"] if col == 0 else v["offset"] * 100)
             self.symmetry_spins[col].setValue(v["symmetry"] * 100)
             if col != 0:

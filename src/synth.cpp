@@ -18,11 +18,14 @@ constexpr float MAX_FM_INDEX = 3.0f;  // 300 %: 2 octaves up
 constexpr float FM_RANGE_OCTAVES = 2.0f;
 constexpr int TABLE_SIZE = 256;
 constexpr uint32_t MAX_RECORDING_SAMPLES = 44100;  // 1 s per column
+constexpr uint8_t MAX_BEND_RANGE = 24;  // semitones: two octaves each way
 
 struct Voice {
   uint8_t note;
   uint8_t velocity;
   bool held;           // key is down (envelope may still be releasing after)
+  bool sustained;      // key is up but the sustain pedal holds the note
+  bool running;        // its oscillators are computing (see synthService)
   uint32_t startedAt;  // allocation order, for voice stealing
 };
 
@@ -33,15 +36,20 @@ uint32_t voiceCounter = 0;
 // velocity-sensitive, peaking at 0.75 V per voice (4 voices reach full scale).
 SynthSettings settings = {
     {
-        {true, Shape::Square, true, 1.0f, true, 0.75f, 0.0f, 0.5f, 0.0f},
-        {false, Shape::Sine, false, 5.0f, false, 0.02f, 0.0f, 0.5f, 0.0f},
-        {false, Shape::Sine, false, 6.0f, false, 0.3f, 0.0f, 0.5f, 0.0f},
+        {true, Shape::Square, true, 1.0f, LevelSource::Velocity, 0.75f, 0.0f, 0.5f, 0.0f},
+        {false, Shape::Sine, false, 5.0f, LevelSource::Fixed, 0.02f, 0.0f, 0.5f, 0.0f},
+        {false, Shape::Sine, false, 6.0f, LevelSource::Fixed, 0.3f, 0.0f, 0.5f, 0.0f},
     },
     5.0f,
     30.0f,
     {},
     {},
+    2,  // +-2 semitones, the General MIDI default
+    0,  // omni
 };
+
+MidiControls controls = {0, 0, false};
+float bendFactor = 1.0f;  // pitch multiplier from the bend wheel
 
 // Wavetables for shapes the library lacks (one per section), plus a constant
 // table that makes the AM modulator output 1.0 when AM is off.
@@ -139,12 +147,18 @@ void setOscillator(Oscillator &oscillator, float hz, float amplitude, float offs
 }
 
 float sectionLevel(const ModSection &s, uint8_t velocity) {
-  if (!s.levelFromVelocity) {
-    return s.level;
+  switch (s.levelSource) {
+    case LevelSource::Velocity: {
+      // Squared curve: sounds more even to the ear than a straight line.
+      const float normalized = velocity / 127.0f;
+      return s.level *
+             (MIN_VELOCITY_GAIN + (1.0f - MIN_VELOCITY_GAIN) * normalized * normalized);
+    }
+    case LevelSource::ModWheel:
+      return s.level * (controls.modWheel / 127.0f);  // wheel down = none
+    default:
+      return s.level;
   }
-  // Squared curve: sounds more even to the ear than a straight line.
-  const float normalized = velocity / 127.0f;
-  return s.level * (MIN_VELOCITY_GAIN + (1.0f - MIN_VELOCITY_GAIN) * normalized * normalized);
 }
 
 float sectionFrequency(const ModSection &s, uint8_t note) {
@@ -152,7 +166,7 @@ float sectionFrequency(const ModSection &s, uint8_t note) {
     return s.frequency;
   }
   const float noteHz = 440.0f * powf(2.0f, (static_cast<float>(note) - 69.0f) / 12.0f);
-  return min(noteHz * s.frequency, MAX_AUDIO_HZ);
+  return min(noteHz * bendFactor * s.frequency, MAX_AUDIO_HZ);
 }
 
 bool shapeUsesTable(Shape shape, float symmetry) {
@@ -282,10 +296,15 @@ void applyShapes() {
   applyRouting();
 }
 
-// Applies pitch, levels, and modulation depths for one voice. The unused
-// oscillator of each pair gets amplitude 0, so it stops computing.
+bool voiceSounding(int v) {
+  return voices[v].held || voices[v].sustained || voiceEnvelopes[v].isActive();
+}
+
+// Applies pitch, levels, and modulation depths for one voice. Every stage the
+// voice doesn't use gets amplitude 0, so it stops computing; a silent voice
+// stops all of them.
 void applyVoice(int v) {
-  const Voice &voice = voices[v];
+  Voice &voice = voices[v];
   const ModSection &carrier = settings.sections[0];
   const ModSection &fm = settings.sections[1];
   const ModSection &am = settings.sections[2];
@@ -302,6 +321,11 @@ void applyVoice(int v) {
   voiceAm[v].amplitude(0.0f);
   amSamples[v].amplitude(0.0f);
   liveAms[v].amplitude(0.0f);
+  voice.running = voiceSounding(v);
+  if (!voice.running) {
+    AudioInterrupts();
+    return;
+  }
 
   const float carrierHz = sectionFrequency(carrier, voice.note);
   const float carrierLevel =
@@ -357,12 +381,37 @@ void applyVoice(int v) {
   AudioInterrupts();
 }
 
+void applyAllVoices() {
+  for (int i = 0; i < VOICE_COUNT; ++i) {
+    applyVoice(i);
+  }
+}
+
 void updateNoteLed() {
   bool anyHeld = false;
   for (const Voice &voice : voices) {
-    anyHeld = anyHeld || voice.held;
+    anyHeld = anyHeld || voice.held || voice.sustained;
   }
   digitalWrite(LED_BUILTIN, anyHeld ? HIGH : LOW);
+}
+
+void releaseVoice(int v) {
+  voiceEnvelopes[v].noteOff();
+  voices[v].held = false;
+  voices[v].sustained = false;
+}
+
+bool anySectionUses(LevelSource source) {
+  for (const ModSection &s : settings.sections) {
+    if (s.enabled && s.levelSource == source) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void updateBendFactor() {
+  bendFactor = powf(2.0f, controls.pitchBend / 8192.0f * settings.bendRangeSemitones / 12.0f);
 }
 
 // Picks a voice for a new note: the same note if it is still sounding, then
@@ -382,7 +431,7 @@ int chooseVoice(uint8_t note) {
   int oldestReleased = -1;
   int oldestHeld = 0;
   for (int i = 0; i < VOICE_COUNT; ++i) {
-    if (!voices[i].held &&
+    if (!voices[i].held && !voices[i].sustained &&
         (oldestReleased < 0 || voices[i].startedAt < voices[oldestReleased].startedAt)) {
       oldestReleased = i;
     }
@@ -398,7 +447,8 @@ bool inRange(float value, float low, float high) {
 }
 
 bool sectionValid(Section section, const ModSection &s) {
-  if (static_cast<uint8_t>(s.shape) >= SHAPE_COUNT || !inRange(s.symmetry, 0.0f, 1.0f) ||
+  if (static_cast<uint8_t>(s.shape) >= SHAPE_COUNT ||
+      static_cast<uint8_t>(s.levelSource) >= LEVEL_SOURCE_COUNT || !inRange(s.symmetry, 0.0f, 1.0f) ||
       !inRange(s.phaseDegrees, 0.0f, 360.0f)) {
     return false;
   }
@@ -436,17 +486,15 @@ void synthSetup() {
     voiceEnvelopes[i].decay(0.0f);
     voiceEnvelopes[i].sustain(1.0f);
     voiceEnvelopes[i].release(settings.releaseMs);
-    voices[i] = {60, 100, false, 0};
+    voices[i] = {60, 100, false, false, false, 0};
   }
   applyShapes();
-  for (int i = 0; i < VOICE_COUNT; ++i) {
-    applyVoice(i);
-  }
+  applyAllVoices();
 }
 
 void synthNoteOn(uint8_t note, uint8_t velocity) {
   const int v = chooseVoice(note);
-  voices[v] = {note, velocity, true, ++voiceCounter};
+  voices[v] = {note, velocity, true, false, false, ++voiceCounter};
   applyVoice(v);
   AudioNoInterrupts();
   // Restart the modulators at their configured phase, so every note starts
@@ -461,11 +509,23 @@ void synthNoteOn(uint8_t note, uint8_t velocity) {
   updateNoteLed();
 }
 
+void synthService() {
+  for (int i = 0; i < VOICE_COUNT; ++i) {
+    if (voices[i].running && !voiceSounding(i)) {
+      applyVoice(i);  // the release has finished: stop its oscillators
+    }
+  }
+}
+
 void synthNoteOff(uint8_t note) {
   for (int i = 0; i < VOICE_COUNT; ++i) {
     if (voices[i].held && voices[i].note == note) {
-      voiceEnvelopes[i].noteOff();
-      voices[i].held = false;
+      if (controls.sustain) {
+        voices[i].held = false;
+        voices[i].sustained = true;  // released when the pedal comes up
+      } else {
+        releaseVoice(i);
+      }
     }
   }
   updateNoteLed();
@@ -473,12 +533,68 @@ void synthNoteOff(uint8_t note) {
 
 void synthAllNotesOff() {
   for (int i = 0; i < VOICE_COUNT; ++i) {
-    if (voices[i].held) {
-      voiceEnvelopes[i].noteOff();
-      voices[i].held = false;
+    if (voices[i].held || voices[i].sustained) {
+      releaseVoice(i);
     }
   }
   updateNoteLed();
+}
+
+void synthPitchBend(int16_t value) {
+  value = constrain(value, -8192, 8191);
+  if (value == controls.pitchBend) {
+    return;
+  }
+  controls.pitchBend = value;
+  updateBendFactor();
+  applyAllVoices();
+}
+
+void synthModWheel(uint8_t value) {
+  value = min(value, static_cast<uint8_t>(127));
+  if (value == controls.modWheel) {
+    return;
+  }
+  controls.modWheel = value;
+  if (anySectionUses(LevelSource::ModWheel)) {
+    applyAllVoices();
+  }
+}
+
+void synthSustain(bool down) {
+  if (down == controls.sustain) {
+    return;
+  }
+  controls.sustain = down;
+  if (!down) {
+    for (int i = 0; i < VOICE_COUNT; ++i) {
+      if (voices[i].sustained) {
+        releaseVoice(i);
+      }
+    }
+    updateNoteLed();
+  }
+}
+
+void synthResetControllers() {
+  synthSustain(false);
+  synthModWheel(0);
+  synthPitchBend(0);
+}
+
+const MidiControls &synthMidiControls() {
+  return controls;
+}
+
+bool synthSetMidiOptions(uint8_t bendRangeSemitones, uint8_t midiChannel) {
+  if (bendRangeSemitones > MAX_BEND_RANGE || midiChannel > 16) {
+    return false;
+  }
+  settings.bendRangeSemitones = bendRangeSemitones;
+  settings.midiChannel = midiChannel;
+  updateBendFactor();
+  applyAllVoices();
+  return true;
 }
 
 bool synthSetSection(Section section, const ModSection &value) {
@@ -487,9 +603,7 @@ bool synthSetSection(Section section, const ModSection &value) {
   }
   settings.sections[static_cast<uint8_t>(section)] = value;
   applyShapes();
-  for (int i = 0; i < VOICE_COUNT; ++i) {
-    applyVoice(i);  // held notes pick up the change immediately
-  }
+  applyAllVoices();  // held notes pick up the change immediately
   return true;
 }
 
@@ -523,9 +637,7 @@ protocol::Status synthLoadRecording(Section section, const char *name) {
     settings.sections[s].shape = Shape::Sine;  // nothing to play any more
   }
   applyShapes();
-  for (int i = 0; i < VOICE_COUNT; ++i) {
-    applyVoice(i);
-  }
+  applyAllVoices();
   return status;
 }
 
@@ -555,7 +667,7 @@ void synthVoiceMasks(uint8_t &sounding, uint8_t &held) {
     if (voiceEnvelopes[i].isActive()) {
       sounding |= 1 << i;
     }
-    if (voices[i].held) {
+    if (voices[i].held || voices[i].sustained) {
       held |= 1 << i;
     }
   }

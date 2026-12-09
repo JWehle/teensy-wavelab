@@ -20,15 +20,24 @@ uint8_t messageDataLength(uint8_t status) {
   }
 }
 
-void handleMessage(uint8_t status, uint8_t first, uint8_t second) {
-  const uint8_t type = status & 0xF0;
-  if (type == 0x90 && second > 0) {
-    synthNoteOn(first, second);
-  } else if (type == 0x80 || type == 0x90) {
-    synthNoteOff(first);  // Note On with velocity 0 is a Note Off
+void handleControlChange(uint8_t controller, uint8_t value) {
+  switch (controller) {
+    case 1:  // modulation wheel
+      synthModWheel(value);
+      break;
+    case 64:  // sustain (damper) pedal
+      synthSustain(value >= 64);
+      break;
+    case 120:  // all sound off
+    case 123:  // all notes off
+      synthAllNotesOff();
+      break;
+    case 121:  // reset all controllers
+      synthResetControllers();
+      break;
+    default:
+      break;
   }
-  const protocol::MidiMessageBody body = {status, first, second};
-  protocol::sendBody(protocol::Event::MidiMessage, body);
 }
 
 void processByte(uint8_t value) {
@@ -50,13 +59,41 @@ void processByte(uint8_t value) {
   }
   messageData[dataCount++] = value;
   if (dataCount == messageDataLength(activeStatus)) {
-    handleMessage(activeStatus, messageData[0], dataCount > 1 ? messageData[1] : 0);
+    midiInputHandle(activeStatus, messageData[0], dataCount > 1 ? messageData[1] : 0);
     activeStatus = runningStatus;
     dataCount = 0;
   }
 }
 
 }  // namespace
+
+void midiInputHandle(uint8_t status, uint8_t first, uint8_t second) {
+  const uint8_t type = status & 0xF0;
+  const uint8_t channel = synthSettings().midiChannel;
+  if (channel == 0 || (status & 0x0F) == channel - 1) {
+    switch (type) {
+      case 0x90:
+        if (second > 0) {
+          synthNoteOn(first, second);
+          break;
+        }
+        [[fallthrough]];  // Note On with velocity 0 is a Note Off
+      case 0x80:
+        synthNoteOff(first);
+        break;
+      case 0xB0:
+        handleControlChange(first, second);
+        break;
+      case 0xE0:
+        synthPitchBend(static_cast<int16_t>((second << 7 | first) - 8192));
+        break;
+      default:
+        break;
+    }
+  }
+  const protocol::MidiMessageBody body = {status, first, second};
+  protocol::sendBody(protocol::Event::MidiMessage, body);
+}
 
 void midiInputSetup() {
   // SD card writes can stall loop() for tens of ms; 1 KB holds ~330 ms of
