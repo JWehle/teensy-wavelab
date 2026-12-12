@@ -25,8 +25,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import serial
 from serial.tools import list_ports
 
-PROTOCOL_VERSION = 6
-NAME_LENGTH = 40  # recording file names, NUL-padded
+PROTOCOL_VERSION = 8
+NAME_LENGTH = 40  # recording file and preset names, NUL-padded
 TEENSY_USB_VID = 0x16C0
 
 
@@ -94,6 +94,10 @@ class Cmd(IntEnum):
     LOOPBACK_TEST = 0x31
     MIDI_PROBE = 0x33
     MIDI_RAW = 0x34
+    SAVE_PRESET = 0x40
+    LOAD_PRESET = 0x41
+    LIST_PRESETS = 0x42
+    DELETE_PRESET = 0x43
 
 
 class Evt(IntEnum):
@@ -117,6 +121,9 @@ class Evt(IntEnum):
     MIDI_PROBE_RESULT = 0x93
     MIDI_RAW_DATA = 0x94
     MIDI_RAW_END = 0x95
+    PRESET_ENTRY = 0xA0
+    PRESET_LIST_END = 0xA1
+    NOTE_LATENCY = 0xA2
     LOG = 0x9F
 
 
@@ -203,6 +210,9 @@ COMMAND_FORMATS: Dict[Cmd, Tuple[str, Tuple[str, ...]]] = {
     Cmd.PLAY_FILE: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.DOWNLOAD_FILE: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.DELETE_RECORDING: (f"<{NAME_LENGTH}s", ("name",)),
+    Cmd.SAVE_PRESET: (f"<{NAME_LENGTH}s", ("name",)),
+    Cmd.LOAD_PRESET: (f"<{NAME_LENGTH}s", ("name",)),
+    Cmd.DELETE_PRESET: (f"<{NAME_LENGTH}s", ("name",)),
 }
 
 _STATS = ("mean", "minimum", "maximum")
@@ -212,12 +222,12 @@ EVENT_FORMATS: Dict[Evt, Tuple[str, Tuple[str, ...]]] = {
     Evt.PONG: ("<IIBIBB", ("protocol_version", "uptime_ms", "power_sensor_found",
                            "sample_rate", "sd_card_present", "voice_count")),
     Evt.ACK: ("<BB", ("command", "status")),
-    Evt.TELEMETRY: ("<IBffffHHBIIIffBBfhBBI", (
+    Evt.TELEMETRY: ("<IBffffHHBIIIffBBfhBBIH", (
         "uptime_ms", "power_valid", "bus_volts", "current_ma", "audio_cpu",
         "audio_cpu_max", "audio_memory", "audio_memory_max", "audio_mode",
         "recorded_samples", "playback_position", "target_samples",
         "mic_peak", "mic_rms", "voices_sounding", "voices_held", "analog_peak",
-        "pitch_bend", "mod_wheel", "sustain", "loop_max_us")),
+        "pitch_bend", "mod_wheel", "sustain", "loop_max_us", "loop_avg_us")),
     Evt.MIDI_MESSAGE: ("<BBB", ("status", "data1", "data2")),
     Evt.RECORDING_DONE: (f"<BIHfhhI{NAME_LENGTH}s", (
         "result", "samples", "peak", "rms", "minimum", "maximum", "dropped_blocks", "name")),
@@ -237,6 +247,9 @@ EVENT_FORMATS: Dict[Evt, Tuple[str, Tuple[str, ...]]] = {
                             ("shortest_low_us", "shortest_high_us",
                              "low_error_us", "high_error_us")),
     Evt.MIDI_RAW_END: ("<I", ("count",)),
+    Evt.PRESET_ENTRY: (f"<{NAME_LENGTH}s", ("name",)),
+    Evt.PRESET_LIST_END: ("<IB", ("count", "card_present")),
+    Evt.NOTE_LATENCY: ("<HH", ("total_us", "wait_us")),
 }
 
 
@@ -514,3 +527,14 @@ def describe_midi(status: int, data1: int, data2: int) -> str:
     if kind == 0xE0:
         return f"Ch {channel:2d}  Pitch bend {(data2 << 7 | data1) - 8192:+d}"
     return f"{status:02X} {data1:02X} {data2:02X}"
+
+
+PRESET_NAME_CHARACTERS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_()")
+PRESET_NAME_MAX = 31
+
+
+def valid_preset_name(name: str) -> bool:
+    """Preset names the board accepts: 1-31 letters, digits, spaces, - _ ( ),
+    not starting with a space."""
+    return (0 < len(name) <= PRESET_NAME_MAX and not name.startswith(" ")
+            and set(name) <= PRESET_NAME_CHARACTERS)

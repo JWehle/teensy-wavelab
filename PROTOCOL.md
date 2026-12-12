@@ -1,4 +1,4 @@
-# Teensy Synth Lab USB protocol (version 6)
+# Teensy Synth Lab USB protocol (version 8)
 
 The board and the host exchange binary packets over the Teensy's USB serial
 port. The baud rate is ignored. The definitions live in `src/protocol.h`
@@ -54,6 +54,10 @@ result, then the `Ack`.
 | 0x31 | LoopbackTest | — | ~0.6 s; needs a jumper from pin 7 to pin 8 with the mic removed. Sends `LoopbackResult` |
 | 0x33 | MidiProbe | — | 8 s. Sends `MidiProbeResult` |
 | 0x34 | MidiRaw | — | 8 s. Sends `MidiRawData` packets, then `MidiRawEnd` |
+| 0x40 | SavePreset | `name:char[40]` | Saves the current settings as `/presets/<name>.tsp`, replacing any preset of that name. Names: 1–31 letters, digits, spaces, `-`, `_`, `(`, `)`, not starting with a space; otherwise `BadRequest`. `NoCard` without a card |
+| 0x41 | LoadPreset | `name:char[40]` | Applies a preset (see Presets below). `NotFound`; `BadRequest` if the file is damaged or from another file version; `Failed` if some values were out of range (those keep their current value). Sends `Settings` |
+| 0x42 | ListPresets | — | Sends a `PresetEntry` per preset, then `PresetListEnd` |
+| 0x43 | DeletePreset | `name:char[40]` | Deletes a preset. `NotFound` if there is none |
 
 ## Events
 
@@ -62,7 +66,7 @@ result, then the `Ack`.
 | 0x81 | Pong | `protocol_version:u32 uptime_ms:u32 power_sensor_found:u8 sample_rate:u32 sd_card_present:u8 voice_count:u8` |
 | 0x82 | Settings | `attack_ms:f32 release_ms:f32`, 3 × `ModSection` (carrier, FM, AM), 3 × `recording_name:char[40]` (loaded per column; empty = none), 3 × `recording_samples:u32`, `bend_range:u8 midi_channel:u8`: 214 bytes |
 | 0x83 | Ack | `command:u8 status:u8`. Status: 0 ok, 1 busy, 2 (retired), 3 bad request, 4 failed, 5 unknown command, 6 no SD card, 7 file not found |
-| 0x84 | Telemetry | `uptime_ms:u32 power_valid:u8 bus_volts:f32 current_ma:f32 audio_cpu:f32 audio_cpu_max:f32 audio_memory:u16 audio_memory_max:u16 audio_mode:u8 recorded_samples:u32 playback_position:u32 target_samples:u32 mic_peak:f32 mic_rms:f32 voices_sounding:u8 voices_held:u8 analog_peak:f32 pitch_bend:i16 mod_wheel:u8 sustain:u8 loop_max_us:u32` (60 bytes). `audio_mode`: 0 idle, 1 recording, 2 playing, 3 test sound. `target_samples` is the recording length limit (0 = until stopped) or the playing file's length. `mic_peak` and `analog_peak` (A0 input) are the highest peaks since the previous packet; the voice fields are bitmasks (`voices_held` includes notes the sustain pedal holds). `pitch_bend` is −8192..8191, `mod_wheel` 0–127, `sustain` 1 while the pedal is down. `loop_max_us` is the longest pass of the firmware's main loop since the previous packet: how long a MIDI message can wait before it is handled |
+| 0x84 | Telemetry | `uptime_ms:u32 power_valid:u8 bus_volts:f32 current_ma:f32 audio_cpu:f32 audio_cpu_max:f32 audio_memory:u16 audio_memory_max:u16 audio_mode:u8 recorded_samples:u32 playback_position:u32 target_samples:u32 mic_peak:f32 mic_rms:f32 voices_sounding:u8 voices_held:u8 analog_peak:f32 pitch_bend:i16 mod_wheel:u8 sustain:u8 loop_max_us:u32 loop_avg_us:u16` (62 bytes). `audio_mode`: 0 idle, 1 recording, 2 playing, 3 test sound. `target_samples` is the recording length limit (0 = until stopped) or the playing file's length. `mic_peak` and `analog_peak` (A0 input) are the highest peaks since the previous packet; the voice fields are bitmasks (`voices_held` includes notes the sustain pedal holds). `pitch_bend` is −8192..8191, `mod_wheel` 0–127, `sustain` 1 while the pedal is down. `loop_max_us` is the longest pass of the firmware's main loop since the previous packet: how long a MIDI message can wait before it is handled; `loop_avg_us` is the average pass |
 | 0x85 | MidiMessage | `status:u8 data1:u8 data2:u8`: every channel message from the DIN input or `MidiInject`, on any channel (`data2` is 0 for 1-byte messages) |
 | 0x86 | RecordingDone | `result:u8 samples:u32 peak:u16 rms:f32 minimum:i16 maximum:i16 dropped_blocks:u32 name:char[40]`. Result: 0 length reached, 1 stopped, 2 no mic data (file deleted), 3 card error (file kept up to the error). `dropped_blocks` counts audio blocks (64 samples) lost because the card fell 1.5 s behind |
 | 0x87 | PlaybackStarted | `gain:f32 samples:u32 name:char[40]` |
@@ -79,10 +83,28 @@ result, then the `Ack`.
 | 0x93 | MidiProbeResult | `edges:u32 glitches:u32 low_pulse_bits:u32[10] shortest_low_us:f32 shortest_high_us:f32 low_error_us:f32 high_error_us:f32`. `low_pulse_bits[i]` counts low pulses of i+1 bits (index 9 = longer) |
 | 0x94 | MidiRawData | Raw MIDI bytes (active sensing and clock removed) |
 | 0x95 | MidiRawEnd | `count:u32` |
+| 0xA0 | PresetEntry | `name:char[40]`: a preset's name, without `.tsp` |
+| 0xA1 | PresetListEnd | `count:u32 card_present:u8` |
+| 0xA2 | NoteLatency | `total_us:u16 wait_us:u16`, sent for each audio update that starts a note (notes struck together share one). `total_us`: from the firmware handling the note-on to the note's first sample entering the DAC. `wait_us`: the part spent waiting for that audio update; the rest is the I2S output buffer. Measured at the start of the update from the output DMA position and block queue |
 | 0x9F | Log | UTF-8 text; used for the crash report of the previous run, if there was one |
 
 The board only measures in the self-tests; the PASS/FAIL thresholds live in
 `host/teensy_protocol.py` (`judge_*` functions).
+
+## Presets
+
+A preset file is `magic:char[4]` = `TSLP`, `version:u16` = 1,
+`body_size:u16` = 214, the `Settings` event body, and `checksum:u32` (32-bit
+FNV-1a of everything before it): 226 bytes. Loading one sets the envelope and
+MIDI options, reloads each column's recording by name from `/recordings` (if
+a different one is loaded), then sets the columns; a column of the Recording
+type whose recording is gone becomes Sine. The stored `recording_samples`
+are ignored.
+
+The board also saves its current settings to `/presets/.last.tsp` 2 s after
+the last change (not while recording or playing) and loads that file at
+power-up. Names starting with `.` are hidden from `ListPresets` and refused
+by the preset commands.
 
 ## MIDI input
 

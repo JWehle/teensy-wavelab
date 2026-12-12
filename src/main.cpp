@@ -8,6 +8,7 @@
 #include "diagnostics.h"
 #include "midi_input.h"
 #include "power.h"
+#include "presets.h"
 #include "protocol.h"
 #include "recorder.h"
 #include "synth.h"
@@ -20,30 +21,12 @@ float micPeak = 0.0f;
 float micRms = 0.0f;
 float analogInputPeak = 0.0f;
 uint32_t loopMaxUs = 0;  // longest loop() pass since the last telemetry packet
-
-protocol::ModSectionWire toWire(const ModSection &s) {
-  return {s.enabled,   static_cast<uint8_t>(s.shape), s.frequencyFromMidi, s.frequency,
-          static_cast<uint8_t>(s.levelSource), s.level, s.offset, s.symmetry, s.phaseDegrees};
-}
-
-ModSection fromWire(const protocol::ModSectionWire &w) {
-  return {w.enabled != 0,  static_cast<Shape>(w.shape), w.frequencyFromMidi != 0,
-          w.frequency,     static_cast<LevelSource>(w.levelSource), w.level,
-          w.offset,        w.symmetry,                  w.phaseDegrees};
-}
+uint32_t loopPasses = 0;
+uint32_t loopWindowStartedAt = 0;  // micros() when the telemetry window began
 
 void sendSettings() {
-  const SynthSettings &s = synthSettings();
-  protocol::SettingsBody body = {};
-  body.attackMs = s.attackMs;
-  body.releaseMs = s.releaseMs;
-  for (uint8_t i = 0; i < SECTION_COUNT; ++i) {
-    body.sections[i] = toWire(s.sections[i]);
-    memcpy(body.recordingNames[i], s.recordingNames[i], protocol::NAME_LENGTH);
-    body.recordingSamples[i] = s.recordingSamples[i];
-  }
-  body.bendRangeSemitones = s.bendRangeSemitones;
-  body.midiChannel = s.midiChannel;
+  protocol::SettingsBody body;
+  synthSettingsToWire(body);
   protocol::sendBody(protocol::Event::Settings, body);
 }
 
@@ -120,6 +103,10 @@ void sendTelemetry() {
   body.modWheel = controls.modWheel;
   body.sustain = controls.sustain;
   body.loopMaxUs = loopMaxUs;
+  const uint32_t now = micros();
+  body.loopAvgUs = loopPasses ? min((now - loopWindowStartedAt) / loopPasses, 65535UL) : 0;
+  loopPasses = 0;
+  loopWindowStartedAt = now;
   protocol::sendBody(protocol::Event::Telemetry, body);
   micPeak = 0.0f;
   analogInputPeak = 0.0f;
@@ -175,7 +162,7 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
     case Command::SetModulation: {
       protocol::SetModulationBody request;
       if (!readBody(body, length, request) || request.section >= SECTION_COUNT ||
-          !synthSetSection(static_cast<Section>(request.section), fromWire(request.value))) {
+          !synthSetSection(static_cast<Section>(request.section), synthSectionFromWire(request.value))) {
         return Status::BadRequest;
       }
       sendSettings();
@@ -291,6 +278,27 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       return recorderDelete(request.name);
     }
 
+    case Command::SavePreset:
+    case Command::LoadPreset:
+    case Command::DeletePreset: {
+      protocol::FileNameBody request;
+      if (!readBody(body, length, request)) {
+        return Status::BadRequest;
+      }
+      if (command == Command::SavePreset) {
+        return presetSave(request.name);
+      }
+      if (command == Command::DeletePreset) {
+        return presetDelete(request.name);
+      }
+      const Status status = presetLoad(request.name);
+      sendSettings();  // also on failure: some columns may have changed
+      return status;
+    }
+
+    case Command::ListPresets:
+      return presetList();
+
     case Command::StopAudio:
       recorderStop();
       stopTestSound();
@@ -324,6 +332,7 @@ void setup() {
   Serial.begin(115200);  // USB: the baud rate is ignored
   midiInputSetup();
   powerSetup();
+  presetsSetup();  // restore the settings from before the last reset
 }
 
 void loop() {
@@ -331,6 +340,7 @@ void loop() {
   protocol::poll(onPacket);
   midiInputService();
   synthService();
+  presetsService();
   recorderService();
   testSoundService();
   serviceMicMeters();
@@ -339,5 +349,13 @@ void loop() {
     lastTelemetryAt = millis();
     sendTelemetry();
   }
+  AudioLatencyProbe::Result latency;
+  if (latencyProbe.read(latency)) {
+    const protocol::NoteLatencyBody body = {
+        static_cast<uint16_t>(min(latency.totalUs, 65535UL)),
+        static_cast<uint16_t>(min(latency.waitUs, 65535UL))};
+    protocol::sendBody(protocol::Event::NoteLatency, body);
+  }
   loopMaxUs = max(loopMaxUs, micros() - startedAt);
+  ++loopPasses;
 }

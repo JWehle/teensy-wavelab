@@ -113,6 +113,33 @@ class AudioSynthSample : public AudioStream {
   volatile float octaves_ = 1.0f;
 };
 
+// Measures, for each note, the time from the firmware handling its note-on
+// to the note's first sample reaching the DAC. It must be the first audio
+// object constructed, so it runs at the start of every audio update: the
+// update in which the note's envelope starts. At that moment it reads the I2S
+// output's DMA position and block queue, which fix when that update's output
+// block will play.
+class AudioLatencyProbe : public AudioStream {
+ public:
+  struct Result {
+    uint32_t waitUs;   // note-on to the start of the audio update that plays it
+    uint32_t totalUs;  // note-on to its first sample entering the DAC
+  };
+  // Unconnected objects are skipped by the update cycle unless marked active.
+  AudioLatencyProbe() : AudioStream(0, nullptr) { active = true; }
+  // Call when a note-on takes effect. Notes before the next update share it.
+  void markNoteOn();
+  // True once per measured update, with its result.
+  bool read(Result &result);
+  void update() override;
+
+ private:
+  volatile bool pending_ = false;
+  volatile uint32_t noteCycles_ = 0;
+  volatile bool ready_ = false;
+  Result result_ = {};
+};
+
 // Passes a live input through with a gain and offset, standing in for an
 // oscillator. Transmits nothing at amplitude 0.
 class AudioLiveGain : public AudioStream {
@@ -135,6 +162,7 @@ constexpr float MIC_GAIN = 8.0f;
 // input (+-1.1 V at the pin, 12-bit ADC, FIR passband gain 17.4 / 2^15).
 constexpr float ANALOG_GAIN = 1.38f;
 
+extern AudioLatencyProbe latencyProbe;
 extern AudioInputAnalog analogInput;
 extern AudioAmplifier micBoost;
 extern AudioAmplifier analogLevel;

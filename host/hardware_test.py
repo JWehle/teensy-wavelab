@@ -6,7 +6,9 @@ prints PASS/FAIL for each check plus audio CPU and loop timing figures:
     python host/hardware_test.py [--port COM6] [--skip-sd]
 
 It records two short clips from the microphone to the SD card and deletes
-them afterwards. Don't play the MIDI keyboard while it runs: the voice checks
+them afterwards. Your synth settings are saved to a temporary preset first
+and restored at the end (the board autosaves its settings, so the test
+mustn't leave its own behind). Don't play the MIDI keyboard while it runs: the voice checks
 count sounding voices.
 """
 
@@ -139,6 +141,19 @@ class Tester:
         t = self.telemetry()
         self.check("all notes off releases and fades", t.get("voices_sounding") == 0,
                    f"mask {t.get('voices_sounding', 0):08b}")
+        # Quick taps that steal a still-sounding voice: the envelope ignores a
+        # note-off during its 5 ms steal fade, which used to leave notes stuck.
+        for n in range(8):
+            self.link.send(Cmd.NOTE_ON, note=40 + n, velocity=90)
+        for i in range(16):
+            self.link.send(Cmd.NOTE_ON, note=60 + i, velocity=90)
+            self.link.send(Cmd.NOTE_OFF, note=60 + i)
+        for n in range(8):
+            self.link.send(Cmd.NOTE_OFF, note=40 + n)
+        time.sleep(0.3)
+        t = self.telemetry()
+        self.check("quick taps on stolen voices don't stick", t.get("voices_sounding") == 0,
+                   f"still sounding {t.get('voices_sounding', 0):08b}")
 
     def midi_controls(self) -> None:
         print("MIDI controls (injected)")
@@ -213,6 +228,22 @@ class Tester:
                   f"{result['memory']:3d}   loop max {result['loop'] / 1000:.2f} ms")
             return result
 
+        # Key-to-sound inside the Teensy, measured by the firmware on each
+        # note. Low latency is the project's point: this guards it.
+        latencies = []
+        for i in range(60):
+            self.link.send(Cmd.NOTE_ON, note=60 + i % 12, velocity=90)
+            time.sleep(0.004 + (i % 7) * 0.0013)  # land at different points of a block
+            self.link.send(Cmd.NOTE_OFF, note=60 + i % 12)
+            latencies += [e["total_us"] / 1000 for e in self.collect(0.003)
+                          if e.type == Evt.NOTE_LATENCY]
+        latencies += [e["total_us"] / 1000 for e in self.collect(0.2)
+                      if e.type == Evt.NOTE_LATENCY]
+        if self.check("note latency measured", len(latencies) >= 50, f"{len(latencies)} notes"):
+            latencies.sort()
+            print(f"        note-on to DAC: median {latencies[len(latencies) // 2]:.2f} ms, "
+                  f"max {latencies[-1]:.2f} ms")
+            self.check("note-on to DAC under 3 ms", latencies[-1] < 3.0)
         idle = measure("idle")
         self.check("idle audio CPU under 5 %", idle["cpu"] < 5.0)
         for n in range(8):
@@ -336,6 +367,45 @@ class Tester:
             self.collect(0.1)
         self.default_patch()
 
+    def presets(self) -> None:
+        print("Presets")
+        self.quiet()
+        name = "hardware test preset"
+        self.command(Cmd.SET_ENVELOPE, attack_ms=123.0, release_ms=456.0)
+        self.section(1, level=0.07, frequency=7.0)
+        self.command(Cmd.SET_MIDI_OPTIONS, bend_range=5, midi_channel=9)
+        events = self.command(Cmd.SAVE_PRESET, wait=2, name=name)
+        self.check("save preset", self.status(events, Cmd.SAVE_PRESET) == Status.OK)
+        self.default_patch()
+        events = self.command(Cmd.LOAD_PRESET, wait=3, name=name)
+        self.check("load preset", self.status(events, Cmd.LOAD_PRESET) == Status.OK)
+        settings = next((e for e in events if e.type == Evt.SETTINGS), None)
+        restored = settings is not None and (
+            settings["attack_ms"] == 123.0 and settings["release_ms"] == 456.0
+            and settings["bend_range"] == 5 and settings["midi_channel"] == 9
+            and settings["sections"][1]["enabled"] == 1
+            and abs(settings["sections"][1]["level"] - 0.07) < 1e-6
+            and settings["sections"][1]["frequency"] == 7.0)
+        self.check("preset restores every value", restored)
+        self.link.send(Cmd.LIST_PRESETS)
+        events = self.collect(3, lambda e: e.type == Evt.PRESET_LIST_END)
+        names = [e["name"] for e in events if e.type == Evt.PRESET_ENTRY]
+        self.check("list shows the preset", name in names)
+        self.check("list hides the autosave", not any(n.startswith(".") for n in names))
+        for bad in ("../escape", ".last", " leading space", "x" * 32, ""):
+            events = self.command(Cmd.SAVE_PRESET, name=bad)
+            if self.status(events, Cmd.SAVE_PRESET) != Status.BAD_REQUEST:
+                self.check(f"bad preset name {bad!r} rejected", False)
+                break
+        else:
+            self.check("bad preset names rejected", True)
+        events = self.command(Cmd.DELETE_PRESET, wait=2, name=name)
+        self.check("delete preset", self.status(events, Cmd.DELETE_PRESET) == Status.OK)
+        events = self.command(Cmd.LOAD_PRESET, wait=2, name=name)
+        self.check("deleted preset is gone",
+                   self.status(events, Cmd.LOAD_PRESET) == Status.NOT_FOUND)
+        self.default_patch()
+
     def dac(self) -> None:
         print("DAC current test")
         self.quiet()
@@ -355,9 +425,13 @@ def main() -> int:
     args = parser.parse_args()
     link = tp.TeensyLink.open(args.port)
     tester = Tester(link)
+    backup = "hardware test backup"
+    backed_up = False
     try:
         link.send(Cmd.SET_TELEMETRY, period_ms=0)
         tester.collect(0.3)
+        backed_up = tester.status(tester.command(Cmd.SAVE_PRESET, wait=2, name=backup),
+                                  Cmd.SAVE_PRESET) == Status.OK
         tester.default_patch()
         tester.basics()
         tester.voices()
@@ -366,10 +440,16 @@ def main() -> int:
         tester.live_inputs()
         if not args.skip_sd:
             tester.sd_card()
+            tester.presets()
         tester.dac()
     finally:
         tester.quiet()
-        tester.default_patch()
+        if backed_up:
+            tester.command(Cmd.LOAD_PRESET, wait=3, name=backup)
+            tester.command(Cmd.DELETE_PRESET, wait=2, name=backup)
+            print("Your synth settings are restored.")
+        else:
+            tester.default_patch()
         link.send(Cmd.SET_TELEMETRY, period_ms=0)
         time.sleep(0.1)
         link.close()

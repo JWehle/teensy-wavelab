@@ -81,6 +81,84 @@ void AudioSynthSample::update() {
   }
 }
 
+namespace {
+
+// The I2S output's queue state is private; explicit template instantiation
+// may name private members, which lets the probe read them without changing
+// the library.
+template <typename Tag, typename Tag::type Member>
+struct PrivateAccess {
+  friend typename Tag::type get(Tag) { return Member; }
+};
+struct SecondBlockTag {
+  using type = audio_block_t **;
+  friend type get(SecondBlockTag);
+};
+struct OffsetTag {
+  using type = uint16_t *;
+  friend type get(OffsetTag);
+};
+template struct PrivateAccess<SecondBlockTag, &AudioOutputI2S::block_left_2nd>;
+template struct PrivateAccess<OffsetTag, &AudioOutputI2S::block_left_offset>;
+
+// The protected parts, through a derived class.
+struct OutputI2SAccess : AudioOutputI2S {
+  // 16-bit samples left in the DMA's pass over its buffer of
+  // AUDIO_BLOCK_SAMPLES stereo frames.
+  static uint32_t samplesLeft() { return dma.TCD->CITER_ELINKNO; }
+  static bool haveFirstBlock() { return block_left_1st != nullptr; }
+};
+
+}  // namespace
+
+void AudioLatencyProbe::markNoteOn() {
+  if (!pending_) {
+    noteCycles_ = ARM_DWT_CYCCNT;  // the earliest note waiting for this update
+    pending_ = true;
+  }
+}
+
+bool AudioLatencyProbe::read(Result &result) {
+  if (!ready_) {
+    return false;
+  }
+  AudioNoInterrupts();
+  result = result_;
+  ready_ = false;
+  AudioInterrupts();
+  return true;
+}
+
+void AudioLatencyProbe::update() {
+  if (!pending_) {
+    return;
+  }
+  constexpr uint32_t HALF = AUDIO_BLOCK_SAMPLES / 2;
+  __disable_irq();  // read the DMA and the queue at one instant
+  const uint32_t now = ARM_DWT_CYCCNT;
+  const uint32_t samplesLeft = OutputI2SAccess::samplesLeft();
+  const bool first = OutputI2SAccess::haveFirstBlock();
+  const bool second = *get(SecondBlockTag()) != nullptr;
+  const uint32_t offset = *get(OffsetTag());
+  __enable_irq();
+
+  // Frames until this update's block starts playing: the rest of the half
+  // the DMA is sending, the other half (already filled), then the blocks
+  // queued ahead of it. With two queued, the output drops the oldest.
+  const uint32_t position = AUDIO_BLOCK_SAMPLES - min(samplesLeft / 2, static_cast<uint32_t>(AUDIO_BLOCK_SAMPLES));
+  uint32_t frames = HALF - position % HALF + HALF;
+  if (first && second) {
+    frames += AUDIO_BLOCK_SAMPLES;
+  } else if (first) {
+    frames += AUDIO_BLOCK_SAMPLES - offset;
+  }
+  const float cyclesPerUs = F_CPU_ACTUAL / 1e6f;
+  const uint32_t waitUs = static_cast<uint32_t>((now - noteCycles_) / cyclesPerUs);
+  result_ = {waitUs, waitUs + static_cast<uint32_t>(frames * 1e6f / AUDIO_SAMPLE_RATE_EXACT)};
+  ready_ = true;
+  pending_ = false;
+}
+
 void AudioLiveGain::update() {
   audio_block_t *input = receiveReadOnly(0);
   const float magnitude = magnitude_;
@@ -177,6 +255,8 @@ void AudioPlayRing::update() {
   release(block);
 }
 
+// The latency probe must run first in every update (see AudioLatencyProbe).
+AudioLatencyProbe latencyProbe;
 // Sources first, so each update cycle processes them before the mixers.
 AudioInputI2S microphoneInput;
 AudioInputAnalog analogInput(A0);  // pin 14

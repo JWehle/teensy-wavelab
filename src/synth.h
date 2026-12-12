@@ -90,4 +90,9 @@ bool synthSetSection(Section section, const ModSection &value);
 protocol::Status synthLoadRecording(Section section, const char *name);
 bool synthSetEnvelope(float attackMs, float releaseMs);
 const SynthSettings &synthSettings();
+// The settings as sent in a Settings event (and stored in preset files).
+void synthSettingsToWire(protocol::SettingsBody &body);
+ModSection synthSectionFromWire(const protocol::ModSectionWire &wire);
+// Counts every settings change, so changes can be noticed and autosaved.
+uint32_t synthChangeCount();
 void synthVoiceMasks(uint8_t &sounding, uint8_t &held);

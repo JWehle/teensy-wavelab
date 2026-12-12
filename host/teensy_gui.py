@@ -12,7 +12,7 @@ import csv
 import sys
 import time
 import wave
-from typing import Callable, Deque, Dict, List, Optional, Set
+from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
@@ -22,7 +22,7 @@ from PyQt5.QtGui import QColor, QDoubleValidator, QFont, QKeyEvent, QPainter, QP
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
     QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy,
+    QDoubleSpinBox, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy,
     QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -284,6 +284,7 @@ class SynthTab(QWidget):
 
         sound = QGroupBox("Waveform generator  —  one carrier per voice, with optional FM and AM")
         sound_layout = QVBoxLayout(sound)
+        sound_layout.addLayout(self._preset_row())
         self.modulation = ModulationTable()
         self.modulation.sectionChanged.connect(self._send_section)
         self.modulation.recordingChosen.connect(self._load_recording)
@@ -391,6 +392,107 @@ class SynthTab(QWidget):
         self._midi_log_timer.setSingleShot(True)
         self._midi_log_timer.setInterval(50)
         self._midi_log_timer.timeout.connect(self._flush_midi_log)
+
+    # ----- presets -----
+
+    def _preset_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Preset"))
+        self.preset_box = QComboBox()
+        self.preset_box.setEditable(True)
+        self.preset_box.setInsertPolicy(QComboBox.NoInsert)
+        self.preset_box.setMinimumWidth(220)
+        self.preset_box.lineEdit().setPlaceholderText("type a name to save")
+        self.preset_box.lineEdit().setMaxLength(tp.PRESET_NAME_MAX)
+        self.preset_box.setToolTip("Pick a preset to load it, or type a new name and press Save.")
+        self.preset_box.activated.connect(lambda _: self._load_preset(only_known=True))
+        row.addWidget(self.preset_box)
+        for text, slot in (("Save", self._save_preset), ("Load", self._load_preset),
+                           ("Delete", self._delete_preset)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        note = QLabel("Saved on the SD card. The current settings also save themselves and "
+                      "come back at power-up.")
+        note.setStyleSheet("color: #8a909b")
+        row.addWidget(note, 1)
+        self._preset_names: List[str] = []
+        self._incoming_presets: List[str] = []
+        self._preset_action: Optional[Tuple[int, str]] = None
+        return row
+
+    def _preset_name(self) -> Optional[str]:
+        name = self.preset_box.currentText().strip()
+        if not tp.valid_preset_name(name):
+            self.app.statusBar().showMessage(
+                "Preset names: 1–31 letters, digits, spaces, - _ ( )", 6000)
+            return None
+        return name
+
+    def _save_preset(self) -> None:
+        name = self._preset_name()
+        if name is None:
+            return
+        if name in self._preset_names and QMessageBox.question(
+                self, "Replace preset", f"Replace the preset “{name}” with the current "
+                "settings?") != QMessageBox.Yes:
+            return
+        self._preset_action = (Cmd.SAVE_PRESET, name)
+        self.app.send(Cmd.SAVE_PRESET, name=name)
+        self.app.send(Cmd.LIST_PRESETS)
+
+    def _load_preset(self, only_known: bool = False) -> None:
+        name = self.preset_box.currentText().strip()
+        if only_known and name not in self._preset_names:
+            return
+        if self._preset_name() is None:
+            return
+        self._preset_action = (Cmd.LOAD_PRESET, name)
+        self.app.send(Cmd.LOAD_PRESET, name=name)
+
+    def _delete_preset(self) -> None:
+        name = self._preset_name()
+        if name is None or QMessageBox.question(
+                self, "Delete preset", f"Delete the preset “{name}” from the SD card?"
+        ) != QMessageBox.Yes:
+            return
+        self._preset_action = (Cmd.DELETE_PRESET, name)
+        self.app.send(Cmd.DELETE_PRESET, name=name)
+        self.app.send(Cmd.LIST_PRESETS)
+
+    def preset_entry(self, e: Dict) -> None:
+        self._incoming_presets.append(e["name"])
+
+    def preset_list_end(self, e: Dict) -> None:
+        self._preset_names = sorted(self._incoming_presets, key=str.lower)
+        self._incoming_presets = []
+        text = self.preset_box.currentText()
+        self.preset_box.blockSignals(True)
+        self.preset_box.clear()
+        self.preset_box.addItems(self._preset_names)
+        self.preset_box.setEditText(text)
+        self.preset_box.blockSignals(False)
+        if not e["card_present"]:
+            self.preset_box.lineEdit().setPlaceholderText("no SD card")
+
+    def preset_ack(self, command: int, status: int) -> None:
+        """Reports the result of this tab's last preset command."""
+        if self._preset_action is None or self._preset_action[0] != command:
+            return
+        name = self._preset_action[1]
+        self._preset_action = None
+        if status == Status.OK:
+            verb = {Cmd.SAVE_PRESET: "Saved", Cmd.LOAD_PRESET: "Loaded",
+                    Cmd.DELETE_PRESET: "Deleted"}[command]
+            self.app.statusBar().showMessage(f"{verb} preset “{name}”", 4000)
+            if command == Cmd.DELETE_PRESET:
+                self.preset_box.setEditText("")
+        elif command == Cmd.LOAD_PRESET and status == Status.FAILED:
+            self.app.statusBar().showMessage(
+                f"Loaded preset “{name}”, but some values were out of range and kept", 8000)
+        elif command == Cmd.LOAD_PRESET and status == Status.BAD_REQUEST:
+            self.app.statusBar().showMessage(
+                f"“{name}” is damaged or from another firmware version", 8000)
 
     def _midi_controls(self) -> QHBoxLayout:
         """Pitch bend and mod wheels, sustain pedal, and MIDI options."""
@@ -998,6 +1100,200 @@ class SortableItem(QTableWidgetItem):
         return super().__lt__(other)
 
 
+class LatencyTab(QWidget):
+    """Live estimate of the delay from pressing a key to hearing it.
+
+    The firmware measures its own part on every note (note-on handled to the
+    note's first sample entering the DAC); the rest is fixed physics or the
+    datasheet, and the speaker distance is the player's to set.
+    """
+
+    MIDI_CABLE_MS = 30 * 32e-3      # 3 bytes x 10 bits at 31,250 baud
+    DAC_FILTER_MS = 22 / 44.1       # PCM5102A normal-latency filter, ~22/fs (datasheet)
+    SPEED_OF_SOUND_M_PER_MS = 0.343
+    NOTES_KEPT = 300
+    GOOD_MS, OK_MS = 7.0, 10.0      # colour thresholds for the total
+
+    def __init__(self, app: "MainWindow"):
+        super().__init__()
+        self.app = app
+        self.notes: Deque = collections.deque(maxlen=self.NOTES_KEPT)  # (total_ms, wait_ms)
+        self.loop_avg_ms = 0.0
+        self.loop_max: Deque = collections.deque(maxlen=50)  # recent per-packet maxima
+        self.attack_ms = 5.0
+        self._dirty = True
+        layout = QVBoxLayout(self)
+
+        readouts = QHBoxLayout()
+        self.typical = big_label()
+        self.worst = big_label()
+        self.firmware = big_label()
+        for title, label in (("Key → your ears, typical", self.typical),
+                             ("Key → your ears, worst", self.worst),
+                             ("Last note, inside the Teensy", self.firmware)):
+            box = QGroupBox(title)
+            QVBoxLayout(box).addWidget(label)
+            readouts.addWidget(box)
+        layout.addLayout(readouts)
+
+        options = QHBoxLayout()
+        options.addWidget(QLabel("Speaker to your ears"))
+        self.distance = QDoubleSpinBox()
+        self.distance.setRange(0.0, 20.0)
+        self.distance.setSingleStep(0.1)
+        self.distance.setValue(1.0)
+        self.distance.setSuffix(" m")
+        self.distance.setToolTip("Sound takes 2.9 ms to travel 1 m. Use 0 for headphones.")
+        self.distance.valueChanged.connect(self._mark_dirty)
+        options.addWidget(self.distance)
+        options.addStretch()
+        reset = QPushButton("Reset")
+        reset.clicked.connect(self.reset)
+        options.addWidget(reset)
+        layout.addLayout(options)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Stage", "Typical", "Worst", "How it's known"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        layout.addWidget(self.table)
+
+        self.figure, (self.ax,), self.canvas = make_figure(1)
+        self.canvas.setMinimumHeight(200)
+        layout.addWidget(self.canvas, 1)
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        self.note.setStyleSheet("color: #8a909b")
+        layout.addWidget(self.note)
+        self.reset()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(250)
+
+    def _mark_dirty(self) -> None:
+        self._dirty = True
+
+    def reset(self) -> None:
+        self.notes.clear()
+        self.loop_max.clear()
+        self._dirty = True
+
+    def note_latency(self, e: Dict) -> None:
+        self.notes.append((e["total_us"] / 1000, e["wait_us"] / 1000))
+        self._dirty = True
+
+    def telemetry(self, t: Dict) -> None:
+        self.loop_avg_ms = t["loop_avg_us"] / 1000
+        self.loop_max.append(t["loop_max_us"] / 1000)
+
+    def set_attack(self, attack_ms: float) -> None:
+        if attack_ms != self.attack_ms:
+            self.attack_ms = attack_ms
+            self._dirty = True
+
+    def stages(self) -> List[tuple]:
+        """(stage, typical ms, worst ms, how it's known), in signal order."""
+        totals = np.array([n[0] for n in self.notes]) if self.notes else None
+        waits = np.array([n[1] for n in self.notes]) if self.notes else None
+        if totals is None:
+            # No note yet: the design values for 64-sample blocks.
+            block = 64 / 44.1
+            update = (block / 2, block, "expected (no notes yet)")
+            buffer = (0.97, 0.97, "expected (no notes yet)")
+        else:
+            buffers = totals - waits
+            count = f"measured, last {len(totals)} notes"
+            update = (float(np.median(waits)), float(waits.max()), count)
+            buffer = (float(np.median(buffers)), float(buffers.max()), count)
+        loop_worst = max(self.loop_max) if self.loop_max else 0.0
+        air = self.distance.value() / self.SPEED_OF_SOUND_M_PER_MS
+        return [
+            ("MIDI cable (3 bytes at 31,250 baud)", self.MIDI_CABLE_MS, self.MIDI_CABLE_MS,
+             "fixed by the MIDI standard"),
+            ("Firmware picks up the message", self.loop_avg_ms / 2, loop_worst,
+             "measured main-loop time"),
+            ("Waiting for the next audio block", update[0], update[1], update[2]),
+            ("I2S output buffer to the DAC", buffer[0], buffer[1], buffer[2]),
+            ("DAC's digital filter", self.DAC_FILTER_MS, self.DAC_FILTER_MS,
+             "PCM5102A datasheet (normal filter)"),
+            ("Sound travelling to your ears", air, air, "speaker distance above"),
+        ]
+
+    def summary(self) -> Tuple[float, float]:
+        stages = self.stages()
+        return sum(s[1] for s in stages), sum(s[2] for s in stages)
+
+    def refresh(self) -> None:
+        self._update_status()  # the status bar shows the total on every tab
+        if not self._dirty or not self.isVisible():
+            return
+        self._dirty = False
+        stages = self.stages()
+        typical, worst = self.summary()
+        self.table.setRowCount(len(stages) + 1)
+        for row, (name, low, high, how) in enumerate(
+                stages + [("Total", typical, worst, "")]):
+            for col, text in enumerate((name, f"{low:.2f} ms", f"{high:.2f} ms", how)):
+                item = QTableWidgetItem(text)
+                if row == len(stages):
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                self.table.setItem(row, col, item)
+        self.table.resizeRowsToContents()
+        self.table.setFixedHeight(self.table.horizontalHeader().height() +
+                                  sum(self.table.rowHeight(r) for r in range(len(stages) + 1)) + 4)
+        for label, value in ((self.typical, typical), (self.worst, worst)):
+            label.setText(f"{value:.1f} ms")
+            label.setStyleSheet(f"color: {self._colour(value)}")
+        self.firmware.setText(f"{self.notes[-1][0]:.2f} ms" if self.notes else "—")
+        self._plot(typical - (self.notes[-1][0] if self.notes else 0))
+        self.note.setText(
+            f"Not included: your keyboard's own key scanning (often 1–3 ms, set by the "
+            f"keyboard) and the attack ({self.attack_ms:.0f} ms: the sound starts at once and "
+            f"reaches full level after that). For comparison, {typical:.1f} ms is like standing "
+            f"{typical * self.SPEED_OF_SOUND_M_PER_MS:.1f} m from an amplifier with no delay at "
+            f"all; many players start to feel a delay around {self.OK_MS:.0f} ms, which PC "
+            f"DAW setups often exceed. Notes from the on-screen keyboard are measured too.")
+
+    def _colour(self, ms: float) -> str:
+        return "#4cd97b" if ms < self.GOOD_MS else "#ffcc4d" if ms < self.OK_MS else "#ff6b6b"
+
+    def _update_status(self) -> None:
+        typical, worst = self.summary()
+        self.app.latency_status.setText(f"key→sound ≈ {typical:.1f} ms (worst {worst:.1f})")
+        self.app.latency_status.setStyleSheet(f"color: {self._colour(worst)}")
+
+    def _plot(self, outside_ms: float) -> None:
+        ax = self.ax
+        ax.clear()
+        ax.set_facecolor("#1e2127")
+        ax.grid(True, color="#353a44", linewidth=0.6)
+        label_axis(ax, "note (most recent on the right)", "milliseconds")
+        if self.notes:
+            inside = np.array([n[0] for n in self.notes])
+            x = np.arange(len(inside)) - len(inside) + 1
+            ax.plot(x, inside + outside_ms, color=ACCENT, linewidth=1,
+                    marker=".", markersize=3, label="key → your ears (estimated)")
+            ax.plot(x, inside, color="#ff9f43", linewidth=1,
+                    marker=".", markersize=3, label="inside the Teensy (measured)")
+            ax.set_xlim(min(x[0], -10), 1)
+        ax.axhline(self.OK_MS, color="#ff6b6b", linestyle="--", linewidth=0.8)
+        ax.text(0.01, self.OK_MS, " where many players start to feel it", color="#ff6b6b",
+                fontsize=8, va="bottom", transform=ax.get_yaxis_transform())
+        ax.set_ylim(0, max(self.OK_MS * 1.3, (self.summary()[1]) * 1.2))
+        if self.notes:
+            ax.legend(loc="upper left", fontsize=8, facecolor="#1e2127", edgecolor="#4b515c",
+                      labelcolor="#c8ccd4")
+        self.canvas.draw_idle()
+
+
 class PowerTab(QWidget):
     HISTORY_SECONDS = 30
 
@@ -1264,18 +1560,25 @@ class MainWindow(QMainWindow):
         self.synth = SynthTab(self)
         self.recorder = RecorderTab(self)
         self.power = PowerTab(self)
+        self.latency_status = QLabel("")
+        self.latency = LatencyTab(self)
         self.diagnostics = DiagnosticsTab(self)
         self.tabs.addTab(self.synth, "Synth")
         self.tabs.addTab(self.recorder, "Recorder")
+        self.tabs.addTab(self.latency, "Latency")
         self.tabs.addTab(self.power, "Power")
         self.tabs.addTab(self.diagnostics, "Diagnostics")
         root.addWidget(self.tabs, 1)
         self.setCentralWidget(central)
 
         self.audio_status = QLabel("")
+        self.statusBar().addPermanentWidget(self.latency_status)
         self.statusBar().addPermanentWidget(self.audio_status)
         self.tabs.setEnabled(False)
 
+        self._ping_timer = QTimer(self)
+        self._ping_timer.timeout.connect(self._retry_handshake)
+        self._ping_tries = 0
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self.poll)
         self.poll_timer.start(15)
@@ -1314,11 +1617,31 @@ class MainWindow(QMainWindow):
         self.connect_button.setText("Disconnect")
         self.connection_label.setText(f"Connecting to {port}…")
         self.send(Cmd.PING)
+        # The board drops replies until it sees the port open (DTR), so the
+        # first Ping can go unanswered: repeat it until a Pong arrives.
+        self._ping_tries = 0
+        self._ping_timer.start(700)
         self.send(Cmd.GET_SETTINGS)
         self.send(Cmd.LIST_RECORDINGS)
+        self.send(Cmd.LIST_PRESETS)
+        self.apply_telemetry_rate()
+
+    def _retry_handshake(self) -> None:
+        if self.link is None:
+            self._ping_timer.stop()
+            return
+        self._ping_tries += 1
+        if self._ping_tries > 8:
+            self._ping_timer.stop()
+            self.connection_label.setText(f"No answer from {self.link.port}: is the firmware "
+                                          "flashed?")
+            return
+        for command in (Cmd.PING, Cmd.GET_SETTINGS, Cmd.LIST_RECORDINGS, Cmd.LIST_PRESETS):
+            self.send(command)
         self.apply_telemetry_rate()
 
     def disconnect_board(self, reason: str = "Disconnected") -> None:
+        self._ping_timer.stop()
         if self.link is None:
             return
         try:
@@ -1391,6 +1714,7 @@ class MainWindow(QMainWindow):
         if kind == Evt.TELEMETRY:
             self.recorder.telemetry(e.fields)
             self.power.telemetry(e.fields)
+            self.latency.telemetry(e.fields)
             self.synth.voice_leds.set_masks(e["voices_sounding"], e["voices_held"])
             self.audio_status.setText(
                 f"audio CPU {e['audio_cpu']:.1f}% (max {e['audio_cpu_max']:.1f}%)   "
@@ -1406,6 +1730,7 @@ class MainWindow(QMainWindow):
         elif kind == Evt.ACK:
             self.handle_ack(e["command"], e["status"])
         elif kind == Evt.PONG:
+            self._ping_timer.stop()
             self.pong = e.fields
             if e["protocol_version"] != tp.PROTOCOL_VERSION:
                 QMessageBox.warning(self, "Firmware mismatch",
@@ -1417,8 +1742,11 @@ class MainWindow(QMainWindow):
                 f"Connected to {self.link.port}  ·  {e['voice_count']} voices  ·  "
                 f"{e['sample_rate']} Hz  ·  {sensor}  ·  {card}")
             self.tabs.setEnabled(True)
+        elif kind == Evt.NOTE_LATENCY:
+            self.latency.note_latency(e.fields)
         elif kind == Evt.SETTINGS:
             self.synth.apply_settings(e.fields)
+            self.latency.set_attack(e["attack_ms"])
         elif kind == Evt.RECORDING_DONE:
             self.recorder.recording_done(e.fields)
         elif kind == Evt.RECORDING_STARTED:
@@ -1451,6 +1779,10 @@ class MainWindow(QMainWindow):
             self.diagnostics.show_result(tp.judge_midi_probe(e.fields))
         elif kind == Evt.MIDI_RAW_DATA:
             self.diagnostics.raw_data(e.raw)
+        elif kind == Evt.PRESET_ENTRY:
+            self.synth.preset_entry(e.fields)
+        elif kind == Evt.PRESET_LIST_END:
+            self.synth.preset_list_end(e.fields)
         elif kind == Evt.MIDI_RAW_END:
             self.diagnostics.raw_end(e["count"])
         elif kind == Evt.LOG:
@@ -1462,6 +1794,9 @@ class MainWindow(QMainWindow):
 
     def handle_ack(self, command: int, status: int) -> None:
         self.diagnostics.finish(command, status)
+        self.synth.preset_ack(command, status)
+        if command == Cmd.LOAD_PRESET and status in (Status.FAILED, Status.BAD_REQUEST):
+            return  # preset_ack explained it
         if command == Cmd.DOWNLOAD_FILE and status != Status.OK:
             handler = self._download_handler()
             if handler:

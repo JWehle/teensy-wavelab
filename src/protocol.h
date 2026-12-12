@@ -9,7 +9,7 @@
 
 namespace protocol {
 
-constexpr uint32_t VERSION = 6;
+constexpr uint32_t VERSION = 8;
 
 // Recording file names (no folder), NUL-padded.
 constexpr size_t NAME_LENGTH = 40;
@@ -38,6 +38,10 @@ enum class Command : uint8_t {
   // 0x32 was AnalogTest (removed in version 5)
   MidiProbe = 0x33,
   MidiRaw = 0x34,
+  SavePreset = 0x40,
+  LoadPreset = 0x41,
+  ListPresets = 0x42,
+  DeletePreset = 0x43,
 };
 
 enum class Event : uint8_t {
@@ -62,6 +66,9 @@ enum class Event : uint8_t {
   MidiProbeResult = 0x93,
   MidiRawData = 0x94,
   MidiRawEnd = 0x95,
+  PresetEntry = 0xA0,
+  PresetListEnd = 0xA1,
+  NoteLatency = 0xA2,
   Log = 0x9F,
 };
 
@@ -184,6 +191,15 @@ struct __attribute__((packed)) TelemetryBody {
   uint8_t modWheel;        // 0..127
   uint8_t sustain;         // 1 = pedal down
   uint32_t loopMaxUs;      // longest loop() pass since the last telemetry packet
+  uint16_t loopAvgUs;      // average loop() pass since the last telemetry packet
+};
+
+// Sent for each audio update that starts a note (notes struck together share
+// one): from the firmware handling the note-on to its first sample entering
+// the DAC.
+struct __attribute__((packed)) NoteLatencyBody {
+  uint16_t totalUs;
+  uint16_t waitUs;  // of which waiting for the next audio update
 };
 
 struct __attribute__((packed)) MidiMessageBody {
@@ -281,6 +297,12 @@ struct __attribute__((packed)) MidiProbeResultBody {
   float shortestHighUs;
   float lowErrorUs;   // median deviation from a whole number of bits
   float highErrorUs;
+};
+
+// PresetEntry is a FileNameBody: the preset's name, without ".tsp".
+struct __attribute__((packed)) PresetListEndBody {
+  uint32_t count;
+  uint8_t cardPresent;
 };
 
 struct __attribute__((packed)) MidiRawEndBody {

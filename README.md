@@ -4,7 +4,9 @@ An 8-voice synthesizer and sampler on a Teensy 4.1, played from a DIN MIDI
 keyboard. Each voice has a Carrier / FM / AM modulation table modeled on the
 Digilent WaveForms generator, with 13 waveform types: the classic shapes,
 recordings from the SD card, and the live microphone or analog input. Pitch
-bend, the mod wheel, and the sustain pedal work as on any synth. An
+bend, the mod wheel, and the sustain pedal work as on any synth. Settings
+save to the SD card as named presets, and come back by themselves after a
+reset. An
 INMP441 microphone records to the SD card, a PCM5102A I2S DAC plays the
 output, and an INA226 monitors the DAC's supply current. The Teensy Synth Lab
 control panel (`host/teensy_gui.py`) talks to the board over a binary USB
@@ -21,6 +23,7 @@ protocol.
 | `src/recorder.*` | Microphone recording to the SD card, playback, listing, download |
 | `src/midi_input.*` | DIN MIDI parser on Serial1: notes, pitch bend, controllers, channel filter |
 | `src/power.*` | INA226 driver |
+| `src/presets.*` | Named presets and the automatic settings save on the SD card |
 | `src/diagnostics.*` | Test sounds and hardware self-tests |
 | `host/teensy_protocol.py` | Python side of the protocol and the self-test PASS/FAIL rules |
 | `host/teensy_gui.py` | PyQt5 control panel |
@@ -57,8 +60,29 @@ close the control panel (it holds the USB port) or press the button on the
 Teensy.
 
 The audio library runs with 64-sample blocks (`-DAUDIO_BLOCK_SAMPLES=64` in
-`platformio.ini`), half the default, so sound leaves the DAC about 3 ms
+`platformio.ini`), half the default, so sound leaves the DAC about 1.5 ms
 sooner after a key press.
+
+## Latency
+
+Low key-to-sound delay is the point of this project. The firmware measures
+its own part on every note: from handling the note-on to the note's first
+sample entering the DAC, typically 1.7 ms and at most 2.4 ms (waiting up to
+one 1.45 ms audio block, plus a 0.97 ms output buffer). The Latency tab adds
+the rest for a live key-to-ears estimate:
+
+| Stage | Delay |
+| --- | --- |
+| MIDI cable: a Note On is 3 bytes at 31,250 baud | 0.96 ms |
+| Firmware picks up the message (main loop averages about 1 µs a pass) | ~0 ms |
+| Waiting for the next audio block | 0–1.45 ms (measured) |
+| I2S output buffer | 0.97 ms (measured) |
+| PCM5102A digital filter (normal-latency setting) | ~0.5 ms |
+| Sound travelling from the speaker | 2.9 ms per metre |
+
+Not counted: the keyboard's own key scanning (often 1–3 ms) and the attack
+time. `host/hardware_test.py` fails if the firmware part ever exceeds 3 ms,
+so a new feature can't quietly add delay.
 
 ## Testing
 
@@ -71,8 +95,9 @@ python host/hardware_test.py
 It checks the protocol, input validation, voice allocation, pitch bend, mod
 wheel, sustain, and channel filter (by injecting MIDI), audio CPU and main
 loop timing, the live inputs, SD recording, playback, listing, download, and
-deletion, the Recording type, and the DAC. It records two short clips and
-deletes them afterwards. Use `--skip-sd` to leave the card alone. Don't play
+deletion, the Recording type, presets, and the DAC. It records two short
+clips and deletes them afterwards, and saves your synth settings first and
+restores them at the end. Use `--skip-sd` to leave the card alone. Don't play
 the MIDI keyboard while it runs.
 
 ## Wiring
@@ -188,6 +213,16 @@ the MIDI timing probe (Diagnostics tab) to check.
   peaking at 0.75 V per voice, so four full-velocity notes reach the DAC's
   2.97 V full scale. The same mix goes to both DAC channels.
 - See PROTOCOL.md for exactly how the FM and AM index values are applied.
+- **Presets**: type a name in the Synth tab's Preset box and press Save; pick
+  one from the list to load it. They are files in `/presets` on the SD card
+  (`.tsp`), and include the modulation table, attack and release, bend range,
+  MIDI channel, and the names of the recordings the columns use. Loading a
+  preset reloads those recordings; if one has been deleted, its column plays a
+  sine instead.
+- The current settings save themselves to the card (`/presets/.last.tsp`) 2 s
+  after you stop changing them, and load again at power-up, so a reset or
+  unplugging doesn't lose your sound. The save holds up MIDI handling for
+  about 6 ms, once; no MIDI bytes are lost.
 - The onboard LED is lit while any key (or the sustain pedal) holds a note.
 - Voices that have finished their release stop computing, so an idle synth
   uses under 3% of the audio CPU and eight voices with FM and AM about 10%.
@@ -216,8 +251,9 @@ connects automatically when it finds one Teensy.
 
 | Tab | What it does |
 | --- | --- |
-| Synth | Carrier/FM/AM modulation table with a live output preview, attack and release; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; on-screen pitch bend and mod wheels and a sustain pedal button (or hold the space bar), which also follow the MIDI keyboard's; bend range and MIDI channel; a live MIDI monitor |
+| Synth | Presets (save, load, delete on the SD card); Carrier/FM/AM modulation table with a live output preview, attack and release; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; on-screen pitch bend and mod wheels and a sustain pedal button (or hold the space bar), which also follow the MIDI keyboard's; bend range and MIDI channel; a live MIDI monitor |
 | Recorder | Record to the SD card for a set length or until Stop; list of recordings on the card (play on the board, download and plot, save WAV to the PC, delete); mic peak/RMS meters; waveform and spectrum plots |
+| Latency | Live key-to-ears delay estimate with a stage-by-stage breakdown (the firmware part measured on every note), a per-note history plot, and a speaker-distance setting; the total also shows in the status bar on every tab |
 | Power | Live INA226 bus voltage, current, and power; 30 s history plots; CSV export |
 | Diagnostics | DAC current test, digital loopback, MIDI timing probe, MIDI raw bytes, each with a PASS/FAIL verdict |
 

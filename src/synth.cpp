@@ -49,6 +49,7 @@ SynthSettings settings = {
 };
 
 MidiControls controls = {0, 0, false};
+uint32_t changeCount = 0;
 float bendFactor = 1.0f;  // pitch multiplier from the bend wheel
 
 // Wavetables for shapes the library lacks (one per section), plus a constant
@@ -505,12 +506,21 @@ void synthNoteOn(uint8_t note, uint8_t velocity) {
   amSamples[v].phase(settings.sections[2].phaseDegrees);
   carrierSamples[v].phase(0.0f);  // a recording starts from its beginning
   voiceEnvelopes[v].noteOn();
+  latencyProbe.markNoteOn();
   AudioInterrupts();
   updateNoteLed();
 }
 
 void synthService() {
   for (int i = 0; i < VOICE_COUNT; ++i) {
+    if (!voices[i].held && !voices[i].sustained && voiceEnvelopes[i].isActive()) {
+      // A note-on to a voice that is still sounding (a stolen voice, or a
+      // repeated note) first fades it out for 5 ms, and the envelope ignores
+      // noteOff() during that fade: a key released that quickly would stick.
+      // Repeat the noteOff until it takes; once the envelope is releasing,
+      // further calls do nothing.
+      voiceEnvelopes[i].noteOff();
+    }
     if (voices[i].running && !voiceSounding(i)) {
       applyVoice(i);  // the release has finished: stop its oscillators
     }
@@ -532,10 +542,9 @@ void synthNoteOff(uint8_t note) {
 }
 
 void synthAllNotesOff() {
+  // Every voice, not just the held ones, so nothing can be left sounding.
   for (int i = 0; i < VOICE_COUNT; ++i) {
-    if (voices[i].held || voices[i].sustained) {
-      releaseVoice(i);
-    }
+    releaseVoice(i);
   }
   updateNoteLed();
 }
@@ -592,6 +601,7 @@ bool synthSetMidiOptions(uint8_t bendRangeSemitones, uint8_t midiChannel) {
   }
   settings.bendRangeSemitones = bendRangeSemitones;
   settings.midiChannel = midiChannel;
+  ++changeCount;
   updateBendFactor();
   applyAllVoices();
   return true;
@@ -602,6 +612,7 @@ bool synthSetSection(Section section, const ModSection &value) {
     return false;
   }
   settings.sections[static_cast<uint8_t>(section)] = value;
+  ++changeCount;
   applyShapes();
   applyAllVoices();  // held notes pick up the change immediately
   return true;
@@ -636,6 +647,7 @@ protocol::Status synthLoadRecording(Section section, const char *name) {
   } else if (settings.sections[s].shape == Shape::Recording) {
     settings.sections[s].shape = Shape::Sine;  // nothing to play any more
   }
+  ++changeCount;
   applyShapes();
   applyAllVoices();
   return status;
@@ -647,6 +659,7 @@ bool synthSetEnvelope(float attackMs, float releaseMs) {
   }
   settings.attackMs = attackMs;
   settings.releaseMs = releaseMs;
+  ++changeCount;
   AudioNoInterrupts();
   for (AudioEffectEnvelope &envelope : voiceEnvelopes) {
     envelope.attack(attackMs);
@@ -658,6 +671,33 @@ bool synthSetEnvelope(float attackMs, float releaseMs) {
 
 const SynthSettings &synthSettings() {
   return settings;
+}
+
+void synthSettingsToWire(protocol::SettingsBody &body) {
+  body = {};
+  body.attackMs = settings.attackMs;
+  body.releaseMs = settings.releaseMs;
+  for (uint8_t i = 0; i < SECTION_COUNT; ++i) {
+    const ModSection &s = settings.sections[i];
+    body.sections[i] = {s.enabled,  static_cast<uint8_t>(s.shape),
+                        s.frequencyFromMidi, s.frequency,
+                        static_cast<uint8_t>(s.levelSource), s.level,
+                        s.offset,   s.symmetry, s.phaseDegrees};
+    memcpy(body.recordingNames[i], settings.recordingNames[i], protocol::NAME_LENGTH);
+    body.recordingSamples[i] = settings.recordingSamples[i];
+  }
+  body.bendRangeSemitones = settings.bendRangeSemitones;
+  body.midiChannel = settings.midiChannel;
+}
+
+ModSection synthSectionFromWire(const protocol::ModSectionWire &w) {
+  return {w.enabled != 0,  static_cast<Shape>(w.shape), w.frequencyFromMidi != 0,
+          w.frequency,     static_cast<LevelSource>(w.levelSource), w.level,
+          w.offset,        w.symmetry,                  w.phaseDegrees};
+}
+
+uint32_t synthChangeCount() {
+  return changeCount;
 }
 
 void synthVoiceMasks(uint8_t &sounding, uint8_t &held) {
