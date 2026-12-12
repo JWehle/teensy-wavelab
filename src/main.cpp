@@ -180,10 +180,20 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       return status;
     }
 
+    case Command::SetFilter: {
+      protocol::FilterWire request;
+      if (!readBody(body, length, request) || !synthSetFilter(synthFilterFromWire(request))) {
+        return Status::BadRequest;
+      }
+      sendSettings();
+      return Status::Ok;
+    }
+
     case Command::SetEnvelope: {
       protocol::SetEnvelopeBody request;
       if (!readBody(body, length, request) ||
-          !synthSetEnvelope(request.attackMs, request.releaseMs)) {
+          !synthSetEnvelope(request.attackMs, request.decayMs, request.sustain,
+                            request.releaseMs)) {
         return Status::BadRequest;
       }
       sendSettings();

@@ -51,14 +51,38 @@ struct ModSection {
   float phaseDegrees;       // FM/AM: modulator phase at note start
 };
 
+enum class FilterType : uint8_t {
+  Off = 0,
+  Ladder = 1,     // 24 dB/octave low-pass, Moog-style ladder: about 6 % CPU per voice
+  LowPass = 2,    // 12 dB/octave state-variable filter
+  BandPass = 3,
+  HighPass = 4,
+  LowPass24 = 5,  // 24 dB/octave: two state-variable stages, a tenth of the ladder's CPU
+};
+constexpr uint8_t FILTER_TYPE_COUNT = 6;
+
+// The per-voice filter and its own ADSR envelope.
+struct FilterSettings {
+  FilterType type;
+  float cutoffHz;     // at C4, before the envelope
+  float resonance;    // 0..1 (the ladder self-oscillates near 1)
+  float keyTrack;     // 0..1: the cutoff follows the played pitch by this fraction
+  float envOctaves;   // -7..7: cutoff shift at the envelope's peak
+  float velocity;     // 0..1: how much velocity scales the envelope amount
+  float attackMs, decayMs, sustain, releaseMs;
+};
+
 struct SynthSettings {
   ModSection sections[SECTION_COUNT];
-  float attackMs;
+  float attackMs;  // volume envelope
+  float decayMs;
+  float sustain;   // 0..1
   float releaseMs;
   char recordingNames[SECTION_COUNT][protocol::NAME_LENGTH];  // "" = none loaded
   uint32_t recordingSamples[SECTION_COUNT];
   uint8_t bendRangeSemitones;  // pitch bend wheel span each way, 0..24
   uint8_t midiChannel;         // 0 = all channels (omni), 1..16
+  FilterSettings filter;
 };
 
 // Live MIDI controller state.
@@ -88,10 +112,14 @@ bool synthSetSection(Section section, const ModSection &value);
 // type. On failure the column has no recording, and a column set to
 // Recording falls back to Sine.
 protocol::Status synthLoadRecording(Section section, const char *name);
-bool synthSetEnvelope(float attackMs, float releaseMs);
+bool synthSetEnvelope(float attackMs, float decayMs, float sustain, float releaseMs);
+bool synthSetFilter(const FilterSettings &filter);
 const SynthSettings &synthSettings();
 // The settings as sent in a Settings event (and stored in preset files).
 void synthSettingsToWire(protocol::SettingsBody &body);
+// The power-up defaults, for fields an older preset file lacks.
+void synthDefaultsToWire(protocol::SettingsBody &body);
+FilterSettings synthFilterFromWire(const protocol::FilterWire &wire);
 ModSection synthSectionFromWire(const protocol::ModSectionWire &wire);
 // Counts every settings change, so changes can be noticed and autosaved.
 uint32_t synthChangeCount();

@@ -1,4 +1,4 @@
-# Teensy Synth Lab USB protocol (version 8)
+# Teensy Synth Lab USB protocol (version 9)
 
 The board and the host exchange binary packets over the Teensy's USB serial
 port. The baud rate is ignored. The definitions live in `src/protocol.h`
@@ -37,7 +37,8 @@ result, then the `Ack`.
 | 0x03 | SetTelemetry | `period_ms:u16` | Stream `Telemetry` every period; 0 stops. Also resets the max CPU/memory figures |
 | 0x10 | SetModulation | `section:u8` + `ModSection` | Sets one column of the modulation table (0 carrier, 1 FM, 2 AM). `BadRequest` if any value is out of range. Sends `Settings` |
 | 0x11 | LoadSectionRecording | `section:u8 name:char[40]` | Loads a WAV from `/recordings` (44.1 kHz, at most 1 s; stereo is averaged) into a column for its Recording type, scaling its peak to full scale. `BadRequest` if longer or another format, `NotFound`, `NoCard`. On failure the column has no recording, and a column set to Recording falls back to Sine. Sends `Settings` |
-| 0x13 | SetEnvelope | `attack_ms:f32 release_ms:f32` | Attack 0–2000 ms, release 0–5000 ms. Sends `Settings` |
+| 0x12 | SetFilter | `Filter` (below) | Sets the per-voice filter and its envelope. `BadRequest` if any value is out of range. Sends `Settings` |
+| 0x13 | SetEnvelope | `attack_ms:f32 decay_ms:f32 sustain:f32 release_ms:f32` | The volume envelope: times 0–5000 ms, sustain level 0–1. Sends `Settings` |
 | 0x14 | NoteOn | `note:u8 velocity:u8` | Velocity 1–127 |
 | 0x15 | NoteOff | `note:u8` | |
 | 0x16 | AllNotesOff | — | Releases every held voice, including notes held by the sustain pedal |
@@ -64,7 +65,7 @@ result, then the `Ack`.
 | Type | Name | Body |
 | --- | --- | --- |
 | 0x81 | Pong | `protocol_version:u32 uptime_ms:u32 power_sensor_found:u8 sample_rate:u32 sd_card_present:u8 voice_count:u8` |
-| 0x82 | Settings | `attack_ms:f32 release_ms:f32`, 3 × `ModSection` (carrier, FM, AM), 3 × `recording_name:char[40]` (loaded per column; empty = none), 3 × `recording_samples:u32`, `bend_range:u8 midi_channel:u8`: 214 bytes |
+| 0x82 | Settings | `attack_ms:f32 release_ms:f32`, 3 × `ModSection` (carrier, FM, AM), 3 × `recording_name:char[40]` (loaded per column; empty = none), 3 × `recording_samples:u32`, `bend_range:u8 midi_channel:u8 decay_ms:f32 sustain:f32`, `Filter`: 259 bytes. Fields are only ever added at the end (see Presets) |
 | 0x83 | Ack | `command:u8 status:u8`. Status: 0 ok, 1 busy, 2 (retired), 3 bad request, 4 failed, 5 unknown command, 6 no SD card, 7 file not found |
 | 0x84 | Telemetry | `uptime_ms:u32 power_valid:u8 bus_volts:f32 current_ma:f32 audio_cpu:f32 audio_cpu_max:f32 audio_memory:u16 audio_memory_max:u16 audio_mode:u8 recorded_samples:u32 playback_position:u32 target_samples:u32 mic_peak:f32 mic_rms:f32 voices_sounding:u8 voices_held:u8 analog_peak:f32 pitch_bend:i16 mod_wheel:u8 sustain:u8 loop_max_us:u32 loop_avg_us:u16` (62 bytes). `audio_mode`: 0 idle, 1 recording, 2 playing, 3 test sound. `target_samples` is the recording length limit (0 = until stopped) or the playing file's length. `mic_peak` and `analog_peak` (A0 input) are the highest peaks since the previous packet; the voice fields are bitmasks (`voices_held` includes notes the sustain pedal holds). `pitch_bend` is −8192..8191, `mod_wheel` 0–127, `sustain` 1 while the pedal is down. `loop_max_us` is the longest pass of the firmware's main loop since the previous packet: how long a MIDI message can wait before it is handled; `loop_avg_us` is the average pass |
 | 0x85 | MidiMessage | `status:u8 data1:u8 data2:u8`: every channel message from the DIN input or `MidiInject`, on any channel (`data2` is 0 for 1-byte messages) |
@@ -94,8 +95,11 @@ The board only measures in the self-tests; the PASS/FAIL thresholds live in
 ## Presets
 
 A preset file is `magic:char[4]` = `TSLP`, `version:u16` = 1,
-`body_size:u16` = 214, the `Settings` event body, and `checksum:u32` (32-bit
-FNV-1a of everything before it): 226 bytes. Loading one sets the envelope and
+`body_size:u16` = 259, the `Settings` event body, and `checksum:u32` (32-bit
+FNV-1a of everything before it): 271 bytes. Files from protocol version 8
+have a 214-byte body (no decay, sustain, or filter); a body of 214 bytes or
+more loads, and the fields it lacks take their defaults (decay 100 ms,
+sustain 1, filter off). Loading one sets the envelope, filter, and
 MIDI options, reloads each column's recording by name from `/recordings` (if
 a different one is loaded), then sets the columns; a column of the Recording
 type whose recording is gone becomes Sine. The stored `recording_samples`
@@ -114,6 +118,32 @@ The DIN input (and `MidiInject`) understands, on the channel set by
 release every note), and CC121 reset controllers (bend centered, mod wheel 0,
 pedal up). While the pedal is down, released keys keep sounding until it
 comes up; a key still held when the pedal comes up keeps sounding.
+
+## Filter (37 bytes)
+
+Each voice has its own filter between the AM stage and its volume envelope,
+with its own filter envelope, shared by `SetFilter` and `Settings`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| type | u8 | 0 off, 1 ladder (4-pole, Moog-style), 2 low-pass 12 dB, 3 band-pass, 4 high-pass, 5 low-pass 24 dB (two state-variable stages) |
+| cutoff_hz | f32 | 20–20000 Hz: the cutoff for note C4 with the filter envelope at zero |
+| resonance | f32 | 0–1. State-variable types: Q 0.7–5 (low-pass 24 dB puts it on its second stage). Ladder: its resonance, self-oscillating near 1 |
+| key_track | f32 | 0–1: how far the cutoff follows the played pitch (and pitch bend); 1 moves it an octave per octave |
+| env_octaves | f32 | −7 to 7: how far the filter envelope moves the cutoff at its peak. Negative lowers it |
+| velocity | f32 | 0–1: how much a soft note shrinks the envelope amount: it is scaled by 1 − velocity + velocity·v/127 |
+| attack_ms, decay_ms | f32 | Filter envelope times, 0–5000 ms |
+| sustain | f32 | 0–1: fraction of the amount held while the key is down |
+| release_ms | f32 | 0–5000 ms |
+
+Per voice, the cutoff is
+`cutoff_hz · 2^(key_track · (note − 60 + bend) / 12 + env_octaves · scale · envelope)`,
+clamped to 20 Hz–20 kHz (the state-variable types stop at 17.6 kHz). Total
+audio CPU measured with all 8 voices sounding a carrier with FM and AM: no
+filter 10.7 %; low-pass 12 dB, band-pass, or high-pass 12.8 %; low-pass
+24 dB 16.4 %; ladder 51.7 %. The ladder makes each audio update take longer,
+which raised the median key-to-sound latency from 1.7 to 2.5 ms at full
+polyphony.
 
 ## ModSection (24 bytes)
 

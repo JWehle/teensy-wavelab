@@ -9,7 +9,7 @@
 
 namespace protocol {
 
-constexpr uint32_t VERSION = 8;
+constexpr uint32_t VERSION = 9;
 
 // Recording file names (no folder), NUL-padded.
 constexpr size_t NAME_LENGTH = 40;
@@ -20,6 +20,7 @@ enum class Command : uint8_t {
   SetTelemetry = 0x03,
   SetModulation = 0x10,
   LoadSectionRecording = 0x11,
+  SetFilter = 0x12,
   SetEnvelope = 0x13,
   NoteOn = 0x14,
   NoteOff = 0x15,
@@ -111,8 +112,26 @@ struct __attribute__((packed)) LoadSectionRecordingBody {
   uint8_t section;
   char name[NAME_LENGTH];  // a WAV in /recordings, 44.1 kHz, at most 1 s
 };
+// The volume envelope.
 struct __attribute__((packed)) SetEnvelopeBody {
   float attackMs;
+  float decayMs;
+  float sustain;  // 0..1, the level held while the key is down
+  float releaseMs;
+};
+// The per-voice filter and its envelope. 37 bytes.
+struct __attribute__((packed)) FilterWire {
+  uint8_t type;        // 0 off, 1 low-pass 24 dB ladder, 2 low-pass 12 dB,
+                       // 3 band-pass, 4 high-pass, 5 low-pass 24 dB (two
+                       // state-variable stages)
+  float cutoffHz;      // 20..20000, at C4 before the envelope
+  float resonance;     // 0..1
+  float keyTrack;      // 0..1: the cutoff follows the played pitch by this fraction
+  float envOctaves;    // -7..7: how far the envelope moves the cutoff at its peak
+  float velocity;      // 0..1: how much key velocity scales the envelope amount
+  float attackMs;
+  float decayMs;
+  float sustain;       // 0..1
   float releaseMs;
 };
 struct __attribute__((packed)) NoteOnBody {
@@ -162,6 +181,9 @@ struct __attribute__((packed)) SettingsBody {
   uint32_t recordingSamples[3];
   uint8_t bendRangeSemitones;
   uint8_t midiChannel;  // 0 = omni
+  float decayMs;        // volume envelope, with attackMs and releaseMs above
+  float sustain;
+  FilterWire filter;
 };
 
 struct __attribute__((packed)) AckBody {

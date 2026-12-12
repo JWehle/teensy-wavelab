@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (
 )
 
 import teensy_protocol as tp
+from envelope_filter import EnvelopeFilterPanel, envelope_curve, filter_response, voice_cutoff
 from modulation import LIVE_SHAPES, ModulationTable, simulate
 from teensy_protocol import Cmd, Evt, Status
 
@@ -119,6 +120,11 @@ class ThrottledSender:
         else:
             self._send()
             self._timer.start()
+
+    def busy(self) -> bool:
+        """True from a send until the interval after the last one ends: the
+        board's replies in that time may predate the latest value."""
+        return self._timer.isActive()
 
     def _timeout(self) -> None:
         if self._pending:
@@ -290,15 +296,6 @@ class SynthTab(QWidget):
         self.modulation.recordingChosen.connect(self._load_recording)
         self.modulation.message.connect(lambda text: app.statusBar().showMessage(text, 8000))
         sound_layout.addWidget(self.modulation)
-        envelope = QGridLayout()
-        self.attack = self._slider(envelope, 0, "Attack", 0, 500, " ms")
-        self.release = self._slider(envelope, 1, "Release", 0, 2000, " ms")
-        self._envelope_sender = ThrottledSender(
-            lambda: app.send(Cmd.SET_ENVELOPE, attack_ms=float(self.attack.value()),
-                             release_ms=float(self.release.value())))
-        self.attack.valueChanged.connect(self._envelope_sender.trigger)
-        self.release.valueChanged.connect(self._envelope_sender.trigger)
-        sound_layout.addLayout(envelope)
         hint = QLabel("Frequency: type a value (440 Hz, 2 kHz) or pick MIDI to follow the key. "
                       "Amplitude/Index: a value, or MIDI velocity / Mod wheel to scale it by how "
                       "hard the key is struck or how far the wheel is up. FM index k bends the pitch up to ×(1+k); 8 voices share the "
@@ -323,6 +320,29 @@ class SynthTab(QWidget):
         self._preview_timer.setInterval(60)
         self._preview_timer.timeout.connect(self.draw_preview)
         self.modulation.sectionChanged.connect(lambda *_: self._preview_timer.start())
+
+        shaping = QHBoxLayout()
+        layout.addLayout(shaping)
+        self.shape = EnvelopeFilterPanel()
+        self._envelope_sender = ThrottledSender(
+            lambda: app.send(Cmd.SET_ENVELOPE, **self.shape.envelope()))
+        self._filter_sender = ThrottledSender(
+            lambda: app.send(Cmd.SET_FILTER, **self.shape.filter()))
+        self.shape.envelopeChanged.connect(self._envelope_sender.trigger)
+        self.shape.filterChanged.connect(self._filter_sender.trigger)
+        for signal in (self.shape.envelopeChanged, self.shape.filterChanged):
+            signal.connect(lambda: self._shape_timer.start())
+        shaping.addWidget(self.shape, 3)
+        shape_preview = QGroupBox("Envelopes and filter response")
+        shape_layout = QVBoxLayout(shape_preview)
+        self.shape_figure, self.shape_axes, canvas = make_figure(2)
+        canvas.setMinimumSize(320, 260)
+        shape_layout.addWidget(canvas)
+        shaping.addWidget(shape_preview, 2)
+        self._shape_timer = QTimer(self)
+        self._shape_timer.setSingleShot(True)
+        self._shape_timer.setInterval(60)
+        self._shape_timer.timeout.connect(self.draw_shape)
 
         middle = QHBoxLayout()
         layout.addLayout(middle)
@@ -582,19 +602,6 @@ class SynthTab(QWidget):
             self.midi_log.appendPlainText("\n".join(self._midi_lines))
             self._midi_lines.clear()
 
-    def _slider(self, grid: QGridLayout, row: int, name: str, low: int, high: int,
-                unit: str) -> QSlider:
-        slider = QSlider(Qt.Horizontal)
-        slider.setRange(low, high)
-        value_label = QLabel()
-        value_label.setMinimumWidth(60)
-        slider.valueChanged.connect(lambda v: value_label.setText(f"{v}{unit}"))
-        slider.show_value = lambda v: value_label.setText(f"{v}{unit}")
-        grid.addWidget(QLabel(name), row, 0)
-        grid.addWidget(slider, row, 1)
-        grid.addWidget(value_label, row, 2)
-        return slider
-
     def _shift_octave(self, delta: int) -> None:
         self.octave_base = max(24, min(96, self.octave_base + delta))
         self.octave_label.setText(f"Typing keys start at {tp.note_name(self.octave_base)}")
@@ -603,13 +610,11 @@ class SynthTab(QWidget):
         self.app.send(Cmd.SET_MODULATION, section=section, **values)
 
     def apply_settings(self, s: Dict) -> None:
-        for widget, value in ((self.attack, round(s["attack_ms"])),
-                              (self.release, round(s["release_ms"]))):
-            # Don't let the board's own settings echo back to it.
-            widget.blockSignals(True)
-            widget.setValue(value)
-            widget.blockSignals(False)
-            widget.show_value(value)
+        # While a control is moving, the board's reply to an earlier value would snap the
+        # other sliders back; the reply to the last send updates them afterwards.
+        if not (self._envelope_sender.busy() or self._filter_sender.busy()):
+            self.shape.apply(s)  # quietly: the board's own settings don't echo back to it
+            self.draw_shape()
         self._set_quietly(self.bend_range, lambda: self.bend_range.setValue(s["bend_range"]))
         self._set_quietly(self.midi_channel,
                           lambda: self.midi_channel.setCurrentIndex(s["midi_channel"]))
@@ -640,6 +645,54 @@ class SynthTab(QWidget):
         if (note, velocity) != (self.preview_note, self.preview_velocity):
             self.preview_note, self.preview_velocity = note, velocity
             self._preview_timer.start()
+            self._shape_timer.start()
+
+    def draw_shape(self) -> None:
+        """Volume level and filter cutoff over one held note, and the filter's response."""
+        env, f = self.shape.envelope(), self.shape.filter()
+        filter_on = f["type"] != tp.FilterType.OFF
+        held = max(env["attack_ms"] + env["decay_ms"],
+                   (f["attack_ms"] + f["decay_ms"]) if filter_on else 0) + 250
+        t, volume = envelope_curve(env["attack_ms"], env["decay_ms"], env["sustain"],
+                                   env["release_ms"], held)
+        top, bottom = self.shape_axes
+        for ax in self.shape_figure.axes[2:]:
+            ax.remove()  # the cutoff axis from the last drawing
+        for ax in (top, bottom):
+            ax.clear()
+            ax.grid(True, color="#353a44", linewidth=0.6)
+        scale, unit = (1e-3, "s") if t[-1] >= 2000 else (1, "ms")
+        top.plot(t * scale, volume, color=ACCENT, linewidth=1.2, label="volume")
+        top.axvline(held * scale, color="#6b717c", linewidth=0.8, linestyle=":")
+        top.set_ylim(0, 1.05)
+        top.set_xlim(0, t[-1] * scale)
+        label_axis(top, f"time ({unit}) · key up at the dotted line", "volume")
+        note, velocity = self.preview_note, self.preview_velocity
+        freqs = np.geomspace(20, 20000, 300)
+        if filter_on:
+            _, level = envelope_curve(f["attack_ms"], f["decay_ms"], f["sustain"],
+                                      f["release_ms"], held, len(t))
+            cutoffs = [voice_cutoff(f, note, velocity, x) for x in level]
+            right = top.twinx()
+            right.plot(t * scale, cutoffs, color="#ff9f43", linewidth=1.2)
+            right.set_yscale("log")
+            right.set_ylim(20, 20000)
+            right.tick_params(colors="#ff9f43", labelsize=8)
+            right.set_ylabel("cutoff (Hz)", color="#ff9f43", fontsize=8)
+            for label, x, style in (("at the envelope's peak", 1.0, "-"),
+                                    ("while held", f["sustain"], "--")):
+                bottom.semilogx(freqs, filter_response(f, voice_cutoff(f, note, velocity, x),
+                                                       freqs),
+                                color="#ff9f43", linewidth=1.0, linestyle=style, label=label)
+            bottom.legend(loc="lower left", fontsize=7, facecolor="#1e2127",
+                          labelcolor="#9aa0aa", edgecolor="#4b515c")
+        else:
+            bottom.semilogx(freqs, np.zeros_like(freqs), color="#6b717c", linewidth=1.0)
+        bottom.set_xlim(20, 20000)
+        bottom.set_ylim(-48, 24)
+        label_axis(bottom, f"frequency (Hz) · {tp.note_name(note)} at velocity {velocity}",
+                   "filter (dB)")
+        self.shape_figure.canvas.draw_idle()
 
     def draw_preview(self) -> None:
         sections = [self.modulation.section_for_preview(i) for i in range(3)]

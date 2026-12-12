@@ -274,6 +274,13 @@ AudioLiveGain liveCarriers[VOICE_COUNT];
 AudioLiveGain liveFms[VOICE_COUNT];
 AudioLiveGain liveAms[VOICE_COUNT];
 AudioEffectMultiply voiceAmMultiply[VOICE_COUNT];
+// Filter envelopes: a DC level (+1 or -1, the envelope amount's sign) shaped
+// per voice, driving the filters' frequency-control inputs.
+AudioSynthWaveformDc filterEnvelopeLevel;
+AudioEffectEnvelope filterEnvelopes[VOICE_COUNT];
+AudioFilterLadder voiceLadders[VOICE_COUNT];
+AudioFilterStateVariable voiceFilters[VOICE_COUNT];
+AudioFilterStateVariable voiceFilters2[VOICE_COUNT];  // second stage of the 24 dB low-pass
 AudioEffectEnvelope voiceEnvelopes[VOICE_COUNT];
 AudioMixer4 voiceMixerLow;   // voices 0-3
 AudioMixer4 voiceMixerHigh;  // voices 4-7
@@ -294,7 +301,13 @@ AudioConnection fmToCarrier[VOICE_COUNT];
 AudioConnection shapeToCarrier[VOICE_COUNT];
 AudioConnection carrierToMultiply[VOICE_COUNT];
 AudioConnection amToMultiply[VOICE_COUNT];
-AudioConnection multiplyToEnvelope[VOICE_COUNT];
+AudioConnection filterInputs[VOICE_COUNT];   // AM stage -> the filter in use
+AudioConnection envelopeInputs[VOICE_COUNT];  // AM stage or filter -> envelope
+AudioConnection levelToFilterEnvelopes[VOICE_COUNT];
+AudioConnection filterEnvelopeToLadders[VOICE_COUNT];
+AudioConnection filterEnvelopeToFilters[VOICE_COUNT];
+AudioConnection filterEnvelopeToFilters2[VOICE_COUNT];
+AudioConnection filterStages[VOICE_COUNT];  // first stage -> second (24 dB low-pass)
 AudioConnection liveCarrierInputs[VOICE_COUNT];
 AudioConnection liveFmInputs[VOICE_COUNT];
 AudioConnection liveAmInputs[VOICE_COUNT];
@@ -334,7 +347,11 @@ void audioSetup() {
     shapeToCarrier[i].connect(carrierShape, 0, voiceCarriers[i], 1);
     carrierToMultiply[i].connect(voiceCarriers[i], 0, voiceAmMultiply[i], 0);
     amToMultiply[i].connect(voiceAm[i], 0, voiceAmMultiply[i], 1);
-    multiplyToEnvelope[i].connect(voiceAmMultiply[i], 0, voiceEnvelopes[i], 0);
+    envelopeInputs[i].connect(voiceAmMultiply[i], 0, voiceEnvelopes[i], 0);  // filter off
+    levelToFilterEnvelopes[i].connect(filterEnvelopeLevel, 0, filterEnvelopes[i], 0);
+    filterEnvelopeToLadders[i].connect(filterEnvelopes[i], 0, voiceLadders[i], 1);
+    filterEnvelopeToFilters[i].connect(filterEnvelopes[i], 0, voiceFilters[i], 1);
+    filterEnvelopeToFilters2[i].connect(filterEnvelopes[i], 0, voiceFilters2[i], 1);
     liveCarrierInputs[i].connect(micBoost, 0, liveCarriers[i], 0);
     liveFmInputs[i].connect(micBoost, 0, liveFms[i], 0);
     liveAmInputs[i].connect(micBoost, 0, liveAms[i], 0);

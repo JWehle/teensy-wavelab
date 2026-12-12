@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import serial
 from serial.tools import list_ports
 
-PROTOCOL_VERSION = 8
+PROTOCOL_VERSION = 9
 NAME_LENGTH = 40  # recording file and preset names, NUL-padded
 TEENSY_USB_VID = 0x16C0
 
@@ -77,6 +77,7 @@ class Cmd(IntEnum):
     SET_TELEMETRY = 0x03
     SET_MODULATION = 0x10
     LOAD_SECTION_RECORDING = 0x11
+    SET_FILTER = 0x12
     SET_ENVELOPE = 0x13
     NOTE_ON = 0x14
     NOTE_OFF = 0x15
@@ -167,6 +168,22 @@ class LevelSource(IntEnum):
     MOD_WHEEL = 2
 
 
+class FilterType(IntEnum):
+    OFF = 0
+    LADDER = 1      # 24 dB/octave low-pass (Moog-style)
+    LOW_PASS = 2    # 12 dB/octave state variable
+    BAND_PASS = 3
+    HIGH_PASS = 4
+    LOW_PASS_24 = 5  # two state-variable stages: a 24 dB slope at a tenth of the ladder's CPU
+
+
+# The per-voice filter and its envelope (FilterWire in protocol.h).
+FILTER_FORMAT = "<Bfffffffff"
+FILTER_FIELDS = ("type", "cutoff_hz", "resonance", "key_track", "env_octaves", "velocity",
+                 "attack_ms", "decay_ms", "sustain", "release_ms")
+FILTER_SIZE = struct.calcsize(FILTER_FORMAT)
+
+
 class Section(IntEnum):
     CARRIER = 0
     FM = 1
@@ -199,7 +216,8 @@ class AudioMode(IntEnum):
 COMMAND_FORMATS: Dict[Cmd, Tuple[str, Tuple[str, ...]]] = {
     Cmd.SET_TELEMETRY: ("<H", ("period_ms",)),
     Cmd.SET_MODULATION: ("<B" + SECTION_FORMAT[1:], ("section",) + SECTION_FIELDS),
-    Cmd.SET_ENVELOPE: ("<ff", ("attack_ms", "release_ms")),
+    Cmd.SET_ENVELOPE: ("<ffff", ("attack_ms", "decay_ms", "sustain", "release_ms")),
+    Cmd.SET_FILTER: (FILTER_FORMAT, FILTER_FIELDS),
     Cmd.NOTE_ON: ("<BB", ("note", "velocity")),
     Cmd.NOTE_OFF: ("<B", ("note",)),
     Cmd.TEST_SOUND: ("<B", ("kind",)),
@@ -315,7 +333,9 @@ def decode_event(packet: bytes) -> Optional[Event]:
         names_at = 8 + 3 * SECTION_SIZE
         counts_at = names_at + 3 * NAME_LENGTH
         options_at = counts_at + 12
-        if len(body) != options_at + 2:
+        adsr_at = options_at + 2
+        filter_at = adsr_at + 8
+        if len(body) != filter_at + FILTER_SIZE:
             return None
         attack_ms, release_ms = struct.unpack_from("<ff", body)
         sections = [dict(zip(SECTION_FIELDS, struct.unpack_from(SECTION_FORMAT, body,
@@ -327,9 +347,12 @@ def decode_event(packet: bytes) -> Optional[Event]:
             section["recording_name"] = _from_wire(raw)
             section["recording_samples"] = counts[i]
         bend_range, midi_channel = struct.unpack_from("<BB", body, options_at)
-        return Event(kind, {"attack_ms": attack_ms, "release_ms": release_ms,
-                            "sections": sections, "bend_range": bend_range,
-                            "midi_channel": midi_channel})
+        decay_ms, sustain = struct.unpack_from("<ff", body, adsr_at)
+        filter_ = dict(zip(FILTER_FIELDS, struct.unpack_from(FILTER_FORMAT, body, filter_at)))
+        return Event(kind, {"attack_ms": attack_ms, "decay_ms": decay_ms, "sustain": sustain,
+                            "release_ms": release_ms, "sections": sections,
+                            "bend_range": bend_range, "midi_channel": midi_channel,
+                            "filter": filter_})
     if kind == Evt.RECORDING_CHUNK:
         (offset,) = struct.unpack_from("<I", body)
         return Event(kind, {"offset": offset}, body[4:])

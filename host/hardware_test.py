@@ -83,12 +83,34 @@ class Tester:
         values.update(overrides)
         return self.command(Cmd.SET_MODULATION, section=index, **values)
 
+    def filter(self, **overrides) -> List[tp.Event]:
+        values = dict(type=tp.FilterType.LADDER, cutoff_hz=1000.0, resonance=0.2,
+                      key_track=0.5, env_octaves=3.0, velocity=0.5, attack_ms=2.0,
+                      decay_ms=300.0, sustain=0.3, release_ms=200.0)
+        values.update(overrides)
+        return self.command(Cmd.SET_FILTER, **values)
+
+    def note_latencies(self, notes: int = 60) -> List[float]:
+        """Plays quick notes; returns the firmware's note-on-to-DAC times in ms."""
+        latencies = []
+        for i in range(notes):
+            self.link.send(Cmd.NOTE_ON, note=60 + i % 12, velocity=90)
+            time.sleep(0.004 + (i % 7) * 0.0013)  # land at different points of a block
+            self.link.send(Cmd.NOTE_OFF, note=60 + i % 12)
+            latencies += [e["total_us"] / 1000 for e in self.collect(0.003)
+                          if e.type == Evt.NOTE_LATENCY]
+        latencies += [e["total_us"] / 1000 for e in self.collect(0.2)
+                      if e.type == Evt.NOTE_LATENCY]
+        return sorted(latencies)
+
     def default_patch(self) -> None:
         self.section(0, shape=tp.Shape.SQUARE, frequency_from_midi=1, frequency=1.0,
                      level_source=tp.LevelSource.VELOCITY, level=0.75)
         self.section(1, enabled=0)
         self.section(2, enabled=0, frequency=6.0, level=0.3)
-        self.command(Cmd.SET_ENVELOPE, attack_ms=5.0, release_ms=30.0)
+        self.command(Cmd.SET_ENVELOPE, attack_ms=5.0, decay_ms=100.0, sustain=1.0,
+                     release_ms=30.0)
+        self.filter(type=tp.FilterType.OFF)
         self.command(Cmd.SET_MIDI_OPTIONS, bend_range=2, midi_channel=0)
 
     def quiet(self) -> None:
@@ -122,7 +144,8 @@ class Tester:
         events = self.section(1, level_source=3)
         self.check("level source 3 rejected",
                    self.status(events, Cmd.SET_MODULATION) == Status.BAD_REQUEST)
-        events = self.command(Cmd.SET_ENVELOPE, attack_ms=float("nan"), release_ms=10.0)
+        events = self.command(Cmd.SET_ENVELOPE, attack_ms=float("nan"), decay_ms=10.0,
+                              sustain=1.0, release_ms=10.0)
         self.check("NaN attack rejected", self.status(events, Cmd.SET_ENVELOPE) == Status.BAD_REQUEST)
 
     def voices(self) -> None:
@@ -212,6 +235,75 @@ class Tester:
                    settings is not None and settings["sections"][1]["level_source"] == 2)
         self.section(1, enabled=0)
 
+    def filters(self) -> None:
+        print("Filter and envelopes")
+        self.quiet()
+        events = self.filter()
+        settings = next((e for e in events if e.type == Evt.SETTINGS), None)
+        self.check("ladder filter accepted", self.status(events, Cmd.SET_FILTER) == Status.OK
+                   and settings is not None and settings["filter"]["cutoff_hz"] == 1000.0)
+        for label, bad in (("cutoff 5 Hz", dict(cutoff_hz=5.0)), ("type 9", dict(type=9)),
+                           ("envelope 8 octaves", dict(env_octaves=8.0)),
+                           ("sustain 1.5", dict(sustain=1.5))):
+            if self.status(self.filter(**bad), Cmd.SET_FILTER) != Status.BAD_REQUEST:
+                self.check(f"filter {label} rejected", False)
+                break
+        else:
+            self.check("out-of-range filter values rejected", True)
+        events = self.command(Cmd.SET_ENVELOPE, attack_ms=5.0, decay_ms=200.0, sustain=0.4,
+                              release_ms=30.0)
+        self.check("volume ADSR accepted", self.status(events, Cmd.SET_ENVELOPE) == Status.OK)
+        for kind in tp.FilterType:
+            if kind == tp.FilterType.OFF:
+                continue
+            self.filter(type=kind)
+            for n in range(8):
+                self.link.send(Cmd.NOTE_ON, note=48 + 3 * n, velocity=90)
+            self.link.send(Cmd.SET_TELEMETRY, period_ms=100)
+            self.collect(0.25)
+            self.link.send(Cmd.SET_TELEMETRY, period_ms=100)
+            samples = [e.fields for e in self.collect(1.0) if e.type == Evt.TELEMETRY]
+            cpu = max(x["audio_cpu_max"] for x in samples)
+            print(f"        8 voices through {kind.name.lower():10s} CPU max {cpu:5.1f} %")
+            limit = 60.0 if kind == tp.FilterType.LADDER else 30.0  # the ladder is heavy
+            self.check(f"{kind.name.lower()} filter: 8 voices under {limit:.0f} % CPU",
+                       cpu < limit)
+            self.link.send(Cmd.ALL_NOTES_OFF)
+            self.collect(0.3)
+        # Latency with 7 notes held through the 24 dB filter, tapping the 8th.
+        self.filter(type=tp.FilterType.LOW_PASS_24, sustain=1.0)
+        for n in range(7):
+            self.link.send(Cmd.NOTE_ON, note=40 + n, velocity=90)
+        self.collect(0.2)
+        latencies = []
+        for i in range(40):
+            self.link.send(Cmd.NOTE_ON, note=72, velocity=90)
+            time.sleep(0.004 + (i % 7) * 0.0013)
+            self.link.send(Cmd.NOTE_OFF, note=72)
+            latencies += [e["total_us"] / 1000 for e in self.collect(0.04)
+                          if e.type == Evt.NOTE_LATENCY]
+        latencies.sort()
+        self.link.send(Cmd.ALL_NOTES_OFF)
+        self.collect(0.4)
+        if latencies:
+            print(f"        8 voices through low_pass_24: note-on to DAC median "
+                  f"{latencies[len(latencies) // 2]:.2f} ms, max {latencies[-1]:.2f} ms")
+        self.check("filtered full polyphony stays under 3 ms",
+                   bool(latencies) and latencies[-1] < 3.0)
+        self.filter()
+        for n in range(8):
+            self.link.send(Cmd.NOTE_ON, note=40 + n, velocity=90)
+        for i in range(16):
+            self.link.send(Cmd.NOTE_ON, note=60 + i, velocity=90)
+            self.link.send(Cmd.NOTE_OFF, note=60 + i)
+        for n in range(8):
+            self.link.send(Cmd.NOTE_OFF, note=40 + n)
+        time.sleep(0.6)  # filter release is 200 ms
+        t = self.telemetry()
+        self.check("quick taps with the filter on don't stick", t.get("voices_sounding") == 0,
+                   f"still sounding {t.get('voices_sounding', 0):08b}")
+        self.default_patch()
+
     def performance(self) -> None:
         print("Performance")
         self.quiet()
@@ -230,17 +322,8 @@ class Tester:
 
         # Key-to-sound inside the Teensy, measured by the firmware on each
         # note. Low latency is the project's point: this guards it.
-        latencies = []
-        for i in range(60):
-            self.link.send(Cmd.NOTE_ON, note=60 + i % 12, velocity=90)
-            time.sleep(0.004 + (i % 7) * 0.0013)  # land at different points of a block
-            self.link.send(Cmd.NOTE_OFF, note=60 + i % 12)
-            latencies += [e["total_us"] / 1000 for e in self.collect(0.003)
-                          if e.type == Evt.NOTE_LATENCY]
-        latencies += [e["total_us"] / 1000 for e in self.collect(0.2)
-                      if e.type == Evt.NOTE_LATENCY]
+        latencies = self.note_latencies()
         if self.check("note latency measured", len(latencies) >= 50, f"{len(latencies)} notes"):
-            latencies.sort()
             print(f"        note-on to DAC: median {latencies[len(latencies) // 2]:.2f} ms, "
                   f"max {latencies[-1]:.2f} ms")
             self.check("note-on to DAC under 3 ms", latencies[-1] < 3.0)
@@ -371,7 +454,9 @@ class Tester:
         print("Presets")
         self.quiet()
         name = "hardware test preset"
-        self.command(Cmd.SET_ENVELOPE, attack_ms=123.0, release_ms=456.0)
+        self.command(Cmd.SET_ENVELOPE, attack_ms=123.0, decay_ms=50.0, sustain=0.5,
+                     release_ms=456.0)
+        self.filter(cutoff_hz=777.0)
         self.section(1, level=0.07, frequency=7.0)
         self.command(Cmd.SET_MIDI_OPTIONS, bend_range=5, midi_channel=9)
         events = self.command(Cmd.SAVE_PRESET, wait=2, name=name)
@@ -385,7 +470,10 @@ class Tester:
             and settings["bend_range"] == 5 and settings["midi_channel"] == 9
             and settings["sections"][1]["enabled"] == 1
             and abs(settings["sections"][1]["level"] - 0.07) < 1e-6
-            and settings["sections"][1]["frequency"] == 7.0)
+            and settings["sections"][1]["frequency"] == 7.0
+            and settings["decay_ms"] == 50.0 and settings["sustain"] == 0.5
+            and settings["filter"]["type"] == tp.FilterType.LADDER
+            and settings["filter"]["cutoff_hz"] == 777.0)
         self.check("preset restores every value", restored)
         self.link.send(Cmd.LIST_PRESETS)
         events = self.collect(3, lambda e: e.type == Evt.PRESET_LIST_END)
@@ -437,6 +525,7 @@ def main() -> int:
         tester.voices()
         tester.midi_controls()
         tester.performance()
+        tester.filters()
         tester.live_inputs()
         if not args.skip_sd:
             tester.sd_card()

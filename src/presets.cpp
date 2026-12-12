@@ -21,7 +21,9 @@ constexpr char MAGIC[4] = {'T', 'S', 'L', 'P'};
 constexpr uint16_t FILE_VERSION = 1;
 
 // The file is the Settings event body (see PROTOCOL.md) with a header and a
-// checksum.
+// checksum. The body only ever grows at its end, so an older, shorter body
+// still loads: the fields it lacks take their power-up defaults.
+constexpr uint16_t OLDEST_BODY_SIZE = 214;  // before the filter and full ADSR
 struct __attribute__((packed)) PresetFile {
   char magic[4];
   uint16_t version;
@@ -34,11 +36,11 @@ uint32_t savedCount = 0;  // synthChangeCount() when last autosaved
 uint32_t seenCount = 0;
 uint32_t changedAt = 0;
 
-uint32_t checksumOf(const PresetFile &file) {
-  // FNV-1a over everything before the checksum.
-  const auto *bytes = reinterpret_cast<const uint8_t *>(&file);
+// FNV-1a.
+uint32_t checksumOf(const void *data, size_t length) {
+  const auto *bytes = static_cast<const uint8_t *>(data);
   uint32_t hash = 2166136261u;
-  for (size_t i = 0; i < offsetof(PresetFile, checksum); ++i) {
+  for (size_t i = 0; i < length; ++i) {
     hash = (hash ^ bytes[i]) * 16777619u;
   }
   return hash;
@@ -84,7 +86,7 @@ Status writePreset(const char *name) {
   file.version = FILE_VERSION;
   file.bodySize = sizeof(file.body);
   synthSettingsToWire(file.body);
-  file.checksum = checksumOf(file);
+  file.checksum = checksumOf(&file, offsetof(PresetFile, checksum));
   char path[PATH_LENGTH];
   makePath(name, path);
   // Overwrite in place: the file keeps its cluster, so the card only
@@ -105,7 +107,8 @@ Status writePreset(const char *name) {
 // Applies a stored preset: envelope and MIDI options, then each column's
 // recording (reloaded only if a different one is loaded), then the columns.
 Status applyPreset(const protocol::SettingsBody &body) {
-  bool ok = synthSetEnvelope(body.attackMs, body.releaseMs);
+  bool ok = synthSetEnvelope(body.attackMs, body.decayMs, body.sustain, body.releaseMs);
+  ok = synthSetFilter(synthFilterFromWire(body.filter)) && ok;
   ok = synthSetMidiOptions(body.bendRangeSemitones, body.midiChannel) && ok;
   for (uint8_t s = 0; s < SECTION_COUNT; ++s) {
     const auto section = static_cast<Section>(s);
@@ -134,15 +137,32 @@ Status readPreset(const char *name) {
   if (!in) {
     return Status::NotFound;
   }
-  static PresetFile file;
-  const bool complete = in.read(&file, sizeof(file)) == sizeof(file);
+  // header (8 bytes), body, checksum
+  static uint8_t raw[sizeof(PresetFile)];
+  const int length = in.read(raw, sizeof(raw));
   in.close();
-  if (!complete || memcmp(file.magic, MAGIC, sizeof(MAGIC)) != 0 ||
-      file.version != FILE_VERSION || file.bodySize != sizeof(file.body) ||
-      file.checksum != checksumOf(file)) {
-    return Status::BadRequest;  // not a preset, damaged, or from another version
+  constexpr size_t HEADER = offsetof(PresetFile, body);
+  uint16_t version = 0;
+  uint16_t bodySize = 0;
+  if (length >= static_cast<int>(HEADER)) {
+    memcpy(&version, raw + offsetof(PresetFile, version), sizeof(version));
+    memcpy(&bodySize, raw + offsetof(PresetFile, bodySize), sizeof(bodySize));
   }
-  return applyPreset(file.body);
+  uint32_t checksum = 0;
+  const bool shaped = length >= static_cast<int>(HEADER) && memcmp(raw, MAGIC, 4) == 0 &&
+                      version == FILE_VERSION && bodySize >= OLDEST_BODY_SIZE &&
+                      bodySize <= sizeof(protocol::SettingsBody) &&
+                      static_cast<size_t>(length) == HEADER + bodySize + sizeof(checksum);
+  if (shaped) {
+    memcpy(&checksum, raw + HEADER + bodySize, sizeof(checksum));
+  }
+  if (!shaped || checksum != checksumOf(raw, HEADER + bodySize)) {
+    return Status::BadRequest;  // not a preset, damaged, or from a newer firmware
+  }
+  static protocol::SettingsBody body;
+  synthDefaultsToWire(body);
+  memcpy(&body, raw + HEADER, bodySize);
+  return applyPreset(body);
 }
 
 }  // namespace

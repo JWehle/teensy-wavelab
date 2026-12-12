@@ -6,8 +6,11 @@
 namespace {
 
 constexpr float MIN_VELOCITY_GAIN = 0.1f;  // softest key is still audible
-constexpr float MAX_ATTACK_MS = 2000.0f;
-constexpr float MAX_RELEASE_MS = 5000.0f;
+constexpr float MAX_ENVELOPE_MS = 5000.0f;  // each ADSR time
+constexpr float MIN_CUTOFF_HZ = 20.0f;
+constexpr float MAX_CUTOFF_HZ = 20000.0f;
+constexpr float MAX_FILTER_ENV_OCTAVES = 7.0f;  // the filters' control range
+constexpr float C4_NOTE = 60.0f;                // key tracking pivots here
 constexpr float MAX_AUDIO_HZ = 20000.0f;
 constexpr float MIN_RATIO = 0.0001f;  // low enough to play a recording at its own speed
 constexpr float MAX_RATIO = 16.0f;
@@ -40,13 +43,20 @@ SynthSettings settings = {
         {false, Shape::Sine, false, 5.0f, LevelSource::Fixed, 0.02f, 0.0f, 0.5f, 0.0f},
         {false, Shape::Sine, false, 6.0f, LevelSource::Fixed, 0.3f, 0.0f, 0.5f, 0.0f},
     },
-    5.0f,
-    30.0f,
+    5.0f,    // attack ms
+    100.0f,  // decay ms
+    1.0f,    // sustain: an organ-style hold, as before decay existed
+    30.0f,   // release ms
     {},
     {},
     2,  // +-2 semitones, the General MIDI default
     0,  // omni
+    // Filter off; when switched on, a classic pluck: 1 kHz with half key
+    // tracking, opened 3 octaves by its envelope and settling back.
+    {FilterType::Off, 1000.0f, 0.2f, 0.5f, 3.0f, 0.5f, 2.0f, 300.0f, 0.3f, 200.0f},
 };
+const SynthSettings DEFAULTS = settings;
+FilterType filterRouted = FilterType::Off;  // the routing audioSetup() made
 
 MidiControls controls = {0, 0, false};
 uint32_t changeCount = 0;
@@ -379,6 +389,26 @@ void applyVoice(int v) {
     voiceAm[v].amplitude(1.0f);  // constant table: multiplier = 1
     voiceAm[v].offset(0.0f);
   }
+
+  const FilterSettings &filter = settings.filter;
+  if (filter.type != FilterType::Off) {
+    // Key tracking moves the cutoff with the played (and bent) pitch, about C4.
+    const float octavesFromC4 = (voice.note - C4_NOTE) / 12.0f + log2f(bendFactor);
+    const float cutoff = constrain(filter.cutoffHz * exp2f(filter.keyTrack * octavesFromC4),
+                                   MIN_CUTOFF_HZ, MAX_CUTOFF_HZ);
+    // Harder notes open the filter further, by `velocity` of the amount.
+    const float envelope = fabsf(filter.envOctaves) *
+                           (1.0f - filter.velocity + filter.velocity * voice.velocity / 127.0f);
+    if (filter.type == FilterType::Ladder) {
+      voiceLadders[v].frequency(cutoff);
+      voiceLadders[v].octaveControl(envelope);
+    } else {
+      voiceFilters[v].frequency(cutoff);
+      voiceFilters[v].octaveControl(envelope);
+      voiceFilters2[v].frequency(cutoff);
+      voiceFilters2[v].octaveControl(envelope);
+    }
+  }
   AudioInterrupts();
 }
 
@@ -398,6 +428,7 @@ void updateNoteLed() {
 
 void releaseVoice(int v) {
   voiceEnvelopes[v].noteOff();
+  filterEnvelopes[v].noteOff();
   voices[v].held = false;
   voices[v].sustained = false;
 }
@@ -447,6 +478,93 @@ bool inRange(float value, float low, float high) {
   return value >= low && value <= high;  // also rejects NaN
 }
 
+bool adsrValid(float attackMs, float decayMs, float sustain, float releaseMs) {
+  return inRange(attackMs, 0.0f, MAX_ENVELOPE_MS) && inRange(decayMs, 0.0f, MAX_ENVELOPE_MS) &&
+         inRange(sustain, 0.0f, 1.0f) && inRange(releaseMs, 0.0f, MAX_ENVELOPE_MS);
+}
+
+void toWire(const SynthSettings &from, protocol::SettingsBody &body) {
+  body = {};
+  body.attackMs = from.attackMs;
+  body.releaseMs = from.releaseMs;
+  body.decayMs = from.decayMs;
+  body.sustain = from.sustain;
+  for (uint8_t i = 0; i < SECTION_COUNT; ++i) {
+    const ModSection &s = from.sections[i];
+    body.sections[i] = {s.enabled,  static_cast<uint8_t>(s.shape),
+                        s.frequencyFromMidi, s.frequency,
+                        static_cast<uint8_t>(s.levelSource), s.level,
+                        s.offset,   s.symmetry, s.phaseDegrees};
+    memcpy(body.recordingNames[i], from.recordingNames[i], protocol::NAME_LENGTH);
+    body.recordingSamples[i] = from.recordingSamples[i];
+  }
+  body.bendRangeSemitones = from.bendRangeSemitones;
+  body.midiChannel = from.midiChannel;
+  const FilterSettings &f = from.filter;
+  body.filter = {static_cast<uint8_t>(f.type), f.cutoffHz, f.resonance, f.keyTrack,
+                 f.envOctaves, f.velocity, f.attackMs, f.decayMs, f.sustain, f.releaseMs};
+}
+
+// Filter settings shared by every voice: envelope shape and direction,
+// resonance.
+void applyFilterShape() {
+  const FilterSettings &f = settings.filter;
+  AudioNoInterrupts();
+  filterEnvelopeLevel.amplitude(f.envOctaves < 0.0f ? -1.0f : 1.0f);
+  for (int i = 0; i < VOICE_COUNT; ++i) {
+    filterEnvelopes[i].attack(f.attackMs);
+    filterEnvelopes[i].decay(f.decayMs);
+    filterEnvelopes[i].sustain(f.sustain);
+    filterEnvelopes[i].release(f.releaseMs);
+    voiceLadders[i].resonance(f.resonance);
+    const float q = 0.7f + 4.3f * f.resonance;  // the state-variable filter's Q range
+    if (f.type == FilterType::LowPass24) {
+      // Resonance on the second stage only; the first stays near flat.
+      voiceFilters[i].resonance(0.7f);
+      voiceFilters2[i].resonance(q);
+    } else {
+      voiceFilters[i].resonance(q);
+    }
+  }
+  AudioInterrupts();
+}
+
+// Routes each voice through the filter type in use, or around the filters.
+// An unused filter gets no audio and stops computing.
+void applyFilterRouting() {
+  const FilterType type = settings.filter.type;
+  if (type == filterRouted) {
+    return;
+  }
+  filterRouted = type;
+  for (int i = 0; i < VOICE_COUNT; ++i) {
+    filterInputs[i].disconnect();
+    envelopeInputs[i].disconnect();
+    filterStages[i].disconnect();
+    switch (type) {
+      case FilterType::Off:
+        envelopeInputs[i].connect(voiceAmMultiply[i], 0, voiceEnvelopes[i], 0);
+        break;
+      case FilterType::Ladder:
+        filterInputs[i].connect(voiceAmMultiply[i], 0, voiceLadders[i], 0);
+        envelopeInputs[i].connect(voiceLadders[i], 0, voiceEnvelopes[i], 0);
+        break;
+      case FilterType::LowPass24:
+        filterInputs[i].connect(voiceAmMultiply[i], 0, voiceFilters[i], 0);
+        filterStages[i].connect(voiceFilters[i], 0, voiceFilters2[i], 0);
+        envelopeInputs[i].connect(voiceFilters2[i], 0, voiceEnvelopes[i], 0);
+        break;
+      default:  // the state-variable filter's outputs: 0 low, 1 band, 2 high
+        filterInputs[i].connect(voiceAmMultiply[i], 0, voiceFilters[i], 0);
+        envelopeInputs[i].connect(voiceFilters[i],
+                                  static_cast<uint8_t>(type) -
+                                      static_cast<uint8_t>(FilterType::LowPass),
+                                  voiceEnvelopes[i], 0);
+        break;
+    }
+  }
+}
+
 bool sectionValid(Section section, const ModSection &s) {
   if (static_cast<uint8_t>(s.shape) >= SHAPE_COUNT ||
       static_cast<uint8_t>(s.levelSource) >= LEVEL_SOURCE_COUNT || !inRange(s.symmetry, 0.0f, 1.0f) ||
@@ -484,11 +602,17 @@ void synthSetup() {
   for (int i = 0; i < VOICE_COUNT; ++i) {
     voiceEnvelopes[i].attack(settings.attackMs);
     voiceEnvelopes[i].hold(0.0f);
-    voiceEnvelopes[i].decay(0.0f);
-    voiceEnvelopes[i].sustain(1.0f);
+    voiceEnvelopes[i].decay(settings.decayMs);
+    voiceEnvelopes[i].sustain(settings.sustain);
     voiceEnvelopes[i].release(settings.releaseMs);
+    filterEnvelopes[i].hold(0.0f);
+    // The ladder oversamples 4x; linear interpolation instead of its default
+    // polyphase FIR keeps eight of them affordable.
+    voiceLadders[i].interpolationMethod(LADDER_FILTER_INTERPOLATION_LINEAR);
     voices[i] = {60, 100, false, false, false, 0};
   }
+  applyFilterShape();
+  applyFilterRouting();
   applyShapes();
   applyAllVoices();
 }
@@ -506,6 +630,9 @@ void synthNoteOn(uint8_t note, uint8_t velocity) {
   amSamples[v].phase(settings.sections[2].phaseDegrees);
   carrierSamples[v].phase(0.0f);  // a recording starts from its beginning
   voiceEnvelopes[v].noteOn();
+  if (settings.filter.type != FilterType::Off) {
+    filterEnvelopes[v].noteOn();
+  }
   latencyProbe.markNoteOn();
   AudioInterrupts();
   updateNoteLed();
@@ -520,6 +647,7 @@ void synthService() {
       // Repeat the noteOff until it takes; once the envelope is releasing,
       // further calls do nothing.
       voiceEnvelopes[i].noteOff();
+      filterEnvelopes[i].noteOff();  // the same 5 ms trap
     }
     if (voices[i].running && !voiceSounding(i)) {
       applyVoice(i);  // the release has finished: stop its oscillators
@@ -653,19 +781,40 @@ protocol::Status synthLoadRecording(Section section, const char *name) {
   return status;
 }
 
-bool synthSetEnvelope(float attackMs, float releaseMs) {
-  if (!inRange(attackMs, 0.0f, MAX_ATTACK_MS) || !inRange(releaseMs, 0.0f, MAX_RELEASE_MS)) {
+bool synthSetEnvelope(float attackMs, float decayMs, float sustain, float releaseMs) {
+  if (!adsrValid(attackMs, decayMs, sustain, releaseMs)) {
     return false;
   }
   settings.attackMs = attackMs;
+  settings.decayMs = decayMs;
+  settings.sustain = sustain;
   settings.releaseMs = releaseMs;
   ++changeCount;
   AudioNoInterrupts();
   for (AudioEffectEnvelope &envelope : voiceEnvelopes) {
     envelope.attack(attackMs);
+    envelope.decay(decayMs);
+    envelope.sustain(sustain);
     envelope.release(releaseMs);
   }
   AudioInterrupts();
+  return true;
+}
+
+bool synthSetFilter(const FilterSettings &f) {
+  if (static_cast<uint8_t>(f.type) >= FILTER_TYPE_COUNT ||
+      !inRange(f.cutoffHz, MIN_CUTOFF_HZ, MAX_CUTOFF_HZ) || !inRange(f.resonance, 0.0f, 1.0f) ||
+      !inRange(f.keyTrack, 0.0f, 1.0f) ||
+      !inRange(f.envOctaves, -MAX_FILTER_ENV_OCTAVES, MAX_FILTER_ENV_OCTAVES) ||
+      !inRange(f.velocity, 0.0f, 1.0f) ||
+      !adsrValid(f.attackMs, f.decayMs, f.sustain, f.releaseMs)) {
+    return false;
+  }
+  settings.filter = f;
+  ++changeCount;
+  applyFilterShape();
+  applyFilterRouting();
+  applyAllVoices();
   return true;
 }
 
@@ -674,20 +823,16 @@ const SynthSettings &synthSettings() {
 }
 
 void synthSettingsToWire(protocol::SettingsBody &body) {
-  body = {};
-  body.attackMs = settings.attackMs;
-  body.releaseMs = settings.releaseMs;
-  for (uint8_t i = 0; i < SECTION_COUNT; ++i) {
-    const ModSection &s = settings.sections[i];
-    body.sections[i] = {s.enabled,  static_cast<uint8_t>(s.shape),
-                        s.frequencyFromMidi, s.frequency,
-                        static_cast<uint8_t>(s.levelSource), s.level,
-                        s.offset,   s.symmetry, s.phaseDegrees};
-    memcpy(body.recordingNames[i], settings.recordingNames[i], protocol::NAME_LENGTH);
-    body.recordingSamples[i] = settings.recordingSamples[i];
-  }
-  body.bendRangeSemitones = settings.bendRangeSemitones;
-  body.midiChannel = settings.midiChannel;
+  toWire(settings, body);
+}
+
+void synthDefaultsToWire(protocol::SettingsBody &body) {
+  toWire(DEFAULTS, body);
+}
+
+FilterSettings synthFilterFromWire(const protocol::FilterWire &w) {
+  return {static_cast<FilterType>(w.type), w.cutoffHz, w.resonance, w.keyTrack,
+          w.envOctaves, w.velocity, w.attackMs, w.decayMs, w.sustain, w.releaseMs};
 }
 
 ModSection synthSectionFromWire(const protocol::ModSectionWire &w) {

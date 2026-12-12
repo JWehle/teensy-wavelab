@@ -19,7 +19,7 @@ protocol.
 | `src/main.cpp` | Setup, main loop, and command dispatch |
 | `src/protocol.*` | Binary USB protocol: COBS framing and packet structs |
 | `src/audio_system.*` | Every Teensy Audio Library object and connection |
-| `src/synth.*` | 8-voice synth: voice allocation, carrier/FM/AM modulation, velocity, pitch bend, mod wheel, sustain, envelope |
+| `src/synth.*` | 8-voice synth: voice allocation, carrier/FM/AM modulation, velocity, pitch bend, mod wheel, sustain, filter, envelopes |
 | `src/recorder.*` | Microphone recording to the SD card, playback, listing, download |
 | `src/midi_input.*` | DIN MIDI parser on Serial1: notes, pitch bend, controllers, channel filter |
 | `src/power.*` | INA226 driver |
@@ -213,12 +213,26 @@ the MIDI timing probe (Diagnostics tab) to check.
   peaking at 0.75 V per voice, so four full-velocity notes reach the DAC's
   2.97 V full scale. The same mix goes to both DAC channels.
 - See PROTOCOL.md for exactly how the FM and AM index values are applied.
+- **Volume envelope**: full ADSR (attack, decay, sustain level, release; times
+  up to 5 s). The default (5 ms attack, 100 ms decay, sustain 100 %, 30 ms
+  release) sounds like an organ; a short decay with a low sustain plucks.
+  Attack never delays the note: the sound starts at once and grows.
+- **Filter**: each voice has its own filter after the AM stage, with its own
+  ADSR envelope. Types: low-pass 24 dB (the classic synth sound), low-pass
+  12 dB, band-pass, high-pass, and a Moog-style ladder. Cutoff is set for C4;
+  *key track* moves it with the played note, *env amount* sweeps it by up to
+  ±7 octaves at the filter envelope's peak, and *velocity* lets harder notes
+  open it further. The ladder sounds the richest but takes about 40 % of the
+  audio CPU at full polyphony, which raised the median key-to-sound delay
+  from 1.7 to 2.5 ms; the other types cost 2–6 %. *Off* (the default)
+  bypasses the filter entirely.
 - **Presets**: type a name in the Synth tab's Preset box and press Save; pick
   one from the list to load it. They are files in `/presets` on the SD card
-  (`.tsp`), and include the modulation table, attack and release, bend range,
+  (`.tsp`), and include the modulation table, envelope, filter, bend range,
   MIDI channel, and the names of the recordings the columns use. Loading a
   preset reloads those recordings; if one has been deleted, its column plays a
-  sine instead.
+  sine instead. Presets saved before the filter existed still load, with the
+  filter off and the envelope's decay and sustain at their defaults.
 - The current settings save themselves to the card (`/presets/.last.tsp`) 2 s
   after you stop changing them, and load again at power-up, so a reset or
   unplugging doesn't lose your sound. The save holds up MIDI handling for
@@ -251,7 +265,7 @@ connects automatically when it finds one Teensy.
 
 | Tab | What it does |
 | --- | --- |
-| Synth | Presets (save, load, delete on the SD card); Carrier/FM/AM modulation table with a live output preview, attack and release; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; on-screen pitch bend and mod wheels and a sustain pedal button (or hold the space bar), which also follow the MIDI keyboard's; bend range and MIDI channel; a live MIDI monitor |
+| Synth | Presets (save, load, delete on the SD card); Carrier/FM/AM modulation table with a live output preview; volume envelope, filter, and filter envelope controls with a plot of both envelopes and the filter's response for the last key played; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; on-screen pitch bend and mod wheels and a sustain pedal button (or hold the space bar), which also follow the MIDI keyboard's; bend range and MIDI channel; a live MIDI monitor |
 | Recorder | Record to the SD card for a set length or until Stop; list of recordings on the card (play on the board, download and plot, save WAV to the PC, delete); mic peak/RMS meters; waveform and spectrum plots |
 | Latency | Live key-to-ears delay estimate with a stage-by-stage breakdown (the firmware part measured on every note), a per-note history plot, and a speaker-distance setting; the total also shows in the status bar on every tab |
 | Power | Live INA226 bus voltage, current, and power; 30 s history plots; CSV export |
