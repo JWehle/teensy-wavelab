@@ -109,6 +109,7 @@ Status writePreset(const char *name) {
 Status applyPreset(const protocol::SettingsBody &body) {
   bool ok = synthSetEnvelope(body.attackMs, body.decayMs, body.sustain, body.releaseMs);
   ok = synthSetFilter(synthFilterFromWire(body.filter)) && ok;
+  ok = synthSetMaster(synthMasterFromWire(body.master)) && ok;
   ok = synthSetMidiOptions(body.bendRangeSemitones, body.midiChannel) && ok;
   for (uint8_t s = 0; s < SECTION_COUNT; ++s) {
     const auto section = static_cast<Section>(s);
@@ -183,8 +184,12 @@ void presetsService() {
     return;
   }
   // Wait for the settings to settle, and leave the card to the recorder
-  // while it records or plays.
-  if (millis() - changedAt < AUTOSAVE_DELAY_MS || recorderMode() != RecorderMode::Idle) {
+  // while it records or plays. The write holds up MIDI handling for about
+  // 6 ms, so it also waits until nothing has been played for a while.
+  uint8_t sounding, held;
+  synthVoiceMasks(sounding, held);
+  if (millis() - changedAt < AUTOSAVE_DELAY_MS || recorderMode() != RecorderMode::Idle ||
+      sounding || held || millis() - synthLastNoteAt() < AUTOSAVE_DELAY_MS) {
     return;
   }
   savedCount = count;  // also on failure: try again after the next change

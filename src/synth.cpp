@@ -34,6 +34,7 @@ struct Voice {
 
 Voice voices[VOICE_COUNT] = {};
 uint32_t voiceCounter = 0;
+uint32_t lastNoteAt = 0;
 
 // Defaults reproduce the plain synth: bandlimited square at the MIDI pitch,
 // velocity-sensitive, peaking at 0.75 V per voice (4 voices reach full scale).
@@ -54,6 +55,12 @@ SynthSettings settings = {
     // Filter off; when switched on, a classic pluck: 1 kHz with half key
     // tracking, opened 3 octaves by its envelope and settling back.
     {FilterType::Off, 1000.0f, 0.2f, 0.5f, 3.0f, 0.5f, 2.0f, 300.0f, 0.3f, 200.0f},
+    // Full volume, limiter at full scale (so nothing changes below it),
+    // effects off, each ready with a moderate setting.
+    {1.0f, false, true, 0.0f,
+     false, 0.8f, 0.5f, 0.5f,
+     false, 350.0f, 0.35f, 0.6f, 0.3f, true,
+     false, 0.6f, 0.5f, 0.25f},
 };
 const SynthSettings DEFAULTS = settings;
 FilterType filterRouted = FilterType::Off;  // the routing audioSetup() made
@@ -405,8 +412,6 @@ void applyVoice(int v) {
     } else {
       voiceFilters[v].frequency(cutoff);
       voiceFilters[v].octaveControl(envelope);
-      voiceFilters2[v].frequency(cutoff);
-      voiceFilters2[v].octaveControl(envelope);
     }
   }
   AudioInterrupts();
@@ -503,6 +508,12 @@ void toWire(const SynthSettings &from, protocol::SettingsBody &body) {
   const FilterSettings &f = from.filter;
   body.filter = {static_cast<uint8_t>(f.type), f.cutoffHz, f.resonance, f.keyTrack,
                  f.envOctaves, f.velocity, f.attackMs, f.decayMs, f.sustain, f.releaseMs};
+  const MasterSettings &m = from.master;
+  body.master = {m.volume,        m.dcBlock,      m.limiter,       m.ceilingDb,
+                 m.chorusOn,      m.chorusRateHz, m.chorusDepth,   m.chorusMix,
+                 m.delayOn,       m.delayMs,      m.delayFeedback, m.delayTone,
+                 m.delayMix,      m.delayPingPong, m.reverbOn,     m.reverbSize,
+                 m.reverbDamping, m.reverbMix};
 }
 
 // Filter settings shared by every voice: envelope shape and direction,
@@ -518,13 +529,12 @@ void applyFilterShape() {
     filterEnvelopes[i].release(f.releaseMs);
     voiceLadders[i].resonance(f.resonance);
     const float q = 0.7f + 4.3f * f.resonance;  // the state-variable filter's Q range
-    if (f.type == FilterType::LowPass24) {
-      // Resonance on the second stage only; the first stays near flat.
-      voiceFilters[i].resonance(0.7f);
-      voiceFilters2[i].resonance(q);
-    } else {
-      voiceFilters[i].resonance(q);
-    }
+    using Mode = AudioFilterVoice::Mode;
+    const Mode mode = f.type == FilterType::BandPass    ? Mode::BandPass
+                      : f.type == FilterType::HighPass  ? Mode::HighPass
+                      : f.type == FilterType::LowPass24 ? Mode::LowPass24
+                                                        : Mode::LowPass;
+    voiceFilters[i].setMode(mode, q);
   }
   AudioInterrupts();
 }
@@ -540,7 +550,6 @@ void applyFilterRouting() {
   for (int i = 0; i < VOICE_COUNT; ++i) {
     filterInputs[i].disconnect();
     envelopeInputs[i].disconnect();
-    filterStages[i].disconnect();
     switch (type) {
       case FilterType::Off:
         envelopeInputs[i].connect(voiceAmMultiply[i], 0, voiceEnvelopes[i], 0);
@@ -549,17 +558,9 @@ void applyFilterRouting() {
         filterInputs[i].connect(voiceAmMultiply[i], 0, voiceLadders[i], 0);
         envelopeInputs[i].connect(voiceLadders[i], 0, voiceEnvelopes[i], 0);
         break;
-      case FilterType::LowPass24:
+      default:  // the state-variable types: the mode picks the response
         filterInputs[i].connect(voiceAmMultiply[i], 0, voiceFilters[i], 0);
-        filterStages[i].connect(voiceFilters[i], 0, voiceFilters2[i], 0);
-        envelopeInputs[i].connect(voiceFilters2[i], 0, voiceEnvelopes[i], 0);
-        break;
-      default:  // the state-variable filter's outputs: 0 low, 1 band, 2 high
-        filterInputs[i].connect(voiceAmMultiply[i], 0, voiceFilters[i], 0);
-        envelopeInputs[i].connect(voiceFilters[i],
-                                  static_cast<uint8_t>(type) -
-                                      static_cast<uint8_t>(FilterType::LowPass),
-                                  voiceEnvelopes[i], 0);
+        envelopeInputs[i].connect(voiceFilters[i], 0, voiceEnvelopes[i], 0);
         break;
     }
   }
@@ -615,6 +616,7 @@ void synthSetup() {
   applyFilterRouting();
   applyShapes();
   applyAllVoices();
+  masterBus.configure(settings.master);
 }
 
 void synthNoteOn(uint8_t note, uint8_t velocity) {
@@ -635,7 +637,12 @@ void synthNoteOn(uint8_t note, uint8_t velocity) {
   }
   latencyProbe.markNoteOn();
   AudioInterrupts();
+  lastNoteAt = millis();
   updateNoteLed();
+}
+
+uint32_t synthLastNoteAt() {
+  return lastNoteAt;
 }
 
 void synthService() {
@@ -818,6 +825,22 @@ bool synthSetFilter(const FilterSettings &f) {
   return true;
 }
 
+bool synthSetMaster(const MasterSettings &m) {
+  if (!inRange(m.volume, 0.0f, 1.0f) || !inRange(m.ceilingDb, -24.0f, 0.0f) ||
+      !inRange(m.chorusRateHz, 0.05f, 5.0f) || !inRange(m.chorusDepth, 0.0f, 1.0f) ||
+      !inRange(m.chorusMix, 0.0f, 1.0f) || !inRange(m.delayMs, 10.0f, 1000.0f) ||
+      (m.delayPingPong && m.delayMs > 500.0f) || !inRange(m.delayFeedback, 0.0f, 0.95f) ||
+      !inRange(m.delayTone, 0.0f, 1.0f) || !inRange(m.delayMix, 0.0f, 1.0f) ||
+      !inRange(m.reverbSize, 0.0f, 1.0f) || !inRange(m.reverbDamping, 0.0f, 1.0f) ||
+      !inRange(m.reverbMix, 0.0f, 1.0f)) {
+    return false;
+  }
+  settings.master = m;
+  ++changeCount;
+  masterBus.configure(m);
+  return true;
+}
+
 const SynthSettings &synthSettings() {
   return settings;
 }
@@ -833,6 +856,14 @@ void synthDefaultsToWire(protocol::SettingsBody &body) {
 FilterSettings synthFilterFromWire(const protocol::FilterWire &w) {
   return {static_cast<FilterType>(w.type), w.cutoffHz, w.resonance, w.keyTrack,
           w.envOctaves, w.velocity, w.attackMs, w.decayMs, w.sustain, w.releaseMs};
+}
+
+MasterSettings synthMasterFromWire(const protocol::MasterWire &w) {
+  return {w.volume,       w.dcBlock != 0,  w.limiter != 0,  w.ceilingDb,
+          w.chorusOn != 0, w.chorusRateHz, w.chorusDepth,   w.chorusMix,
+          w.delayOn != 0, w.delayMs,       w.delayFeedback, w.delayTone,
+          w.delayMix,     w.delayPingPong != 0, w.reverbOn != 0, w.reverbSize,
+          w.reverbDamping, w.reverbMix};
 }
 
 ModSection synthSectionFromWire(const protocol::ModSectionWire &w) {

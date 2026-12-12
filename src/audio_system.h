@@ -5,9 +5,9 @@
 //                can feed a voice's live carrier, FM, or AM stage
 //   per voice: FM modulator -> carrier (freq input), carrierShape -> carrier
 //              (shape input), carrier x AM modulator -> envelope
-//   voices[0..7] -> voice mixers ----+
-//   sdPlayback (SD card) ------------+--> outputMixerLeft/Right -> I2S out
-//   testSine (diagnostics only) -----+
+//   voices[0..7] -> masterBus (volume, chorus, delay, reverb, limiter) --+
+//   sdPlayback (SD card) ------------------------------------------------+--> outputMixerLeft/Right -> I2S out
+//   testSine (diagnostics only) -----------------------------------------+
 //   I2S in (mic, left) -> sdCapture (SD card), record queue (diagnostics),
 //                         peak, RMS
 //   I2S in (right)     -> loopback queue (diagnostics)
@@ -15,6 +15,8 @@
 
 #include <Arduino.h>
 #include <Audio.h>
+
+#include "master_bus.h"
 
 constexpr int VOICE_COUNT = 8;
 // Each voice holds up to 3 blocks during an update; 8 voices plus the mixers
@@ -47,10 +49,15 @@ class AudioRingBuffer {
 // Copies its input into a ring buffer, from the audio interrupt, so slow SD
 // card writes in loop() never hold audio blocks. Stops by itself after
 // `limit` samples (0 = no limit).
+//
+// fromFirstSound (for resampling the synth, whose master bus sends nothing
+// while silent): capture starts at the first nonzero sample, so the
+// recording has no leading silence, and once started, blocks the input
+// doesn't send are recorded as silence.
 class AudioCaptureRing : public AudioStream {
  public:
   AudioCaptureRing() : AudioStream(1, inputQueue_) {}
-  void start(AudioRingBuffer *ring, uint32_t limit);
+  void start(AudioRingBuffer *ring, uint32_t limit, bool fromFirstSound = false);
   void stop() { active_ = false; }
   bool isActive() const { return active_; }
   uint32_t captured() const { return captured_; }
@@ -64,6 +71,9 @@ class AudioCaptureRing : public AudioStream {
   volatile uint32_t captured_ = 0;
   volatile uint32_t limit_ = 0;
   volatile uint32_t dropped_ = 0;
+  volatile bool waiting_ = false;  // fromFirstSound, before the first sound
+  volatile bool fillGaps_ = false;
+  void store(const int16_t *samples, uint32_t count);
 };
 
 // Plays samples that loop() streams into a ring buffer. Call finishInput()
@@ -131,13 +141,57 @@ class AudioLatencyProbe : public AudioStream {
   void markNoteOn();
   // True once per measured update, with its result.
   bool read(Result &result);
+  // Late updates (the output's half-buffer changed before the update queued
+  // its block: the output then plays half a block later until sound stops)
+  // and the longest time from an update's start to queuing its block, since
+  // the previous call.
+  void takeDeadlineStats(uint16_t &late, uint16_t &maxUs);
   void update() override;
 
  private:
+  friend class AudioDeadlineMonitor;
+  uint32_t startCycles_ = 0;
+  bool startHalf_ = false;  // which half of its buffer the DMA was sending
+  volatile uint16_t late_ = 0;
+  volatile uint32_t maxCycles_ = 0;
   volatile bool pending_ = false;
   volatile uint32_t noteCycles_ = 0;
   volatile bool ready_ = false;
   Result result_ = {};
+};
+
+// A per-voice state-variable filter in the zero-delay-feedback (TPT) form,
+// for the low-pass, band-pass, high-pass, and 24 dB low-pass types. Input 0
+// is audio; input 1, the filter envelope (-1..1), moves the cutoff by
+// octaveControl() octaves. The cutoff is recomputed every 16 samples (0.36
+// ms, finer than any envelope can move) instead of every sample as the
+// library's filter does: about a third of the work, which keeps the audio
+// update inside its deadline with all 8 voices filtered.
+class AudioFilterVoice : public AudioStream {
+ public:
+  enum class Mode : uint8_t { LowPass, BandPass, HighPass, LowPass24 };
+  AudioFilterVoice() : AudioStream(2, inputQueue_) {}
+  void frequency(float hz) { baseHz_ = hz; }
+  void octaveControl(float octaves) { octaves_ = octaves; }
+  // q 0.7..5: on the second stage for LowPass24 (the first stays at 0.7).
+  void setMode(Mode mode, float q);
+  void update() override;
+
+ private:
+  audio_block_t *inputQueue_[2];
+  volatile Mode mode_ = Mode::LowPass;
+  volatile float baseHz_ = 1000.0f;
+  volatile float octaves_ = 0.0f;
+  volatile float k_ = 1.0f / 0.7f;  // 1/Q
+  float ic1_[2] = {}, ic2_[2] = {};  // integrator states per stage
+};
+
+// Constructed right after the I2S output, so it runs as soon as the update
+// has queued its block for the DAC: records whether that was in time.
+class AudioDeadlineMonitor : public AudioStream {
+ public:
+  AudioDeadlineMonitor() : AudioStream(0, nullptr) { active = true; }
+  void update() override;
 };
 
 // Passes a live input through with a gain and offset, standing in for an
@@ -193,14 +247,14 @@ extern AudioEffectEnvelope voiceEnvelopes[VOICE_COUNT];
 extern AudioSynthWaveformDc filterEnvelopeLevel;
 extern AudioEffectEnvelope filterEnvelopes[VOICE_COUNT];
 extern AudioFilterLadder voiceLadders[VOICE_COUNT];
-extern AudioFilterStateVariable voiceFilters[VOICE_COUNT];
-extern AudioFilterStateVariable voiceFilters2[VOICE_COUNT];
-extern AudioConnection filterStages[VOICE_COUNT];
+extern AudioFilterVoice voiceFilters[VOICE_COUNT];
 extern AudioConnection filterInputs[VOICE_COUNT];
 extern AudioConnection envelopeInputs[VOICE_COUNT];
-extern AudioMixer4 voiceMixerAll;
+extern AudioMasterBus masterBus;
 extern AudioPlayRing sdPlayback;
 extern AudioCaptureRing sdCapture;
+// Feeds sdCapture: the microphone, or the synth's mono output (resampling).
+extern AudioConnection captureInput;
 extern AudioSynthWaveformSine testSine;
 extern AudioInputI2S microphoneInput;
 extern AudioRecordQueue microphoneRecordQueue;

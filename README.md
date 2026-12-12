@@ -20,6 +20,7 @@ protocol.
 | `src/protocol.*` | Binary USB protocol: COBS framing and packet structs |
 | `src/audio_system.*` | Every Teensy Audio Library object and connection |
 | `src/synth.*` | 8-voice synth: voice allocation, carrier/FM/AM modulation, velocity, pitch bend, mod wheel, sustain, filter, envelopes |
+| `src/master_bus.*` | Master bus: float mix of the voices, volume, DC blocker, chorus, delay, reverb, limiter |
 | `src/recorder.*` | Microphone recording to the SD card, playback, listing, download |
 | `src/midi_input.*` | DIN MIDI parser on Serial1: notes, pitch bend, controllers, channel filter |
 | `src/power.*` | INA226 driver |
@@ -28,6 +29,8 @@ protocol.
 | `host/teensy_protocol.py` | Python side of the protocol and the self-test PASS/FAIL rules |
 | `host/teensy_gui.py` | PyQt5 control panel |
 | `host/modulation.py` | The GUI's Carrier/FM/AM table and output preview |
+| `host/envelope_filter.py` | The GUI's envelope and filter controls and their preview curves |
+| `host/effects.py` | The GUI's Effects tab |
 | `host/hardware_test.py` | Hardware regression test: run it after any change |
 | `upload_retry.py` | PlatformIO hook that retries a failed first upload |
 | `PROTOCOL.md` | Packet reference |
@@ -83,6 +86,14 @@ the rest for a live key-to-ears estimate:
 Not counted: the keyboard's own key scanning (often 1–3 ms) and the attack
 time. `host/hardware_test.py` fails if the firmware part ever exceeds 3 ms,
 so a new feature can't quietly add delay.
+
+Each audio update has only about 0.25 ms to hand its block to the DAC. One
+that runs late makes the output play 0.7 ms later until the sound stops, so
+the Latency tab shows the longest recent update time and counts late ones.
+Everything except the ladder filter fits, even all 8 voices with FM, AM, the
+24 dB filter, and every effect. The firmware also keeps its main loop
+short: the recording list is sent one file per pass, and the autosave (a
+6 ms card write) waits until nothing has been played for 2 s.
 
 ## Testing
 
@@ -223,16 +234,27 @@ the MIDI timing probe (Diagnostics tab) to check.
   *key track* moves it with the played note, *env amount* sweeps it by up to
   ±7 octaves at the filter envelope's peak, and *velocity* lets harder notes
   open it further. The ladder sounds the richest but takes about 40 % of the
-  audio CPU at full polyphony, which raised the median key-to-sound delay
-  from 1.7 to 2.5 ms; the other types cost 2–6 %. *Off* (the default)
-  bypasses the filter entirely.
+  audio CPU at full polyphony and makes its audio updates miss their
+  deadline, adding 0.7 ms of key-to-sound delay; the other types cost about
+  2 %. *Off* (the default) bypasses the filter entirely.
+- **Effects tab**: synth volume; a limiter (on by default, ceiling 0 dBFS)
+  that keeps chords from clipping without look-ahead, so it adds no delay; a
+  DC blocker; chorus, delay (up to 1 s, or 500 ms ping-pong), and a stereo
+  reverb; meters before and after the limiter. None of the effects delays the
+  note itself: delay and reverb only add sound after it. *Stop all sound*
+  also cuts their tails.
+- **Resampling**: on the Recorder tab, choose *Synth output* and record what
+  you play, after the effects and limiter. Recording starts at the first
+  sound, with no silence before it, so a 1 s recording of one note loads
+  straight into a column as a Recording waveform: a sampler made from your
+  own patch. Files are named `syn_…`.
 - **Presets**: type a name in the Synth tab's Preset box and press Save; pick
   one from the list to load it. They are files in `/presets` on the SD card
-  (`.tsp`), and include the modulation table, envelope, filter, bend range,
+  (`.tsp`), and include the modulation table, envelope, filter, effects, bend range,
   MIDI channel, and the names of the recordings the columns use. Loading a
   preset reloads those recordings; if one has been deleted, its column plays a
-  sine instead. Presets saved before the filter existed still load, with the
-  filter off and the envelope's decay and sustain at their defaults.
+  sine instead. Older presets still load; settings they predate (decay and
+  sustain, the filter, the effects) take their defaults.
 - The current settings save themselves to the card (`/presets/.last.tsp`) 2 s
   after you stop changing them, and load again at power-up, so a reset or
   unplugging doesn't lose your sound. The save holds up MIDI handling for
@@ -266,8 +288,9 @@ connects automatically when it finds one Teensy.
 | Tab | What it does |
 | --- | --- |
 | Synth | Presets (save, load, delete on the SD card); Carrier/FM/AM modulation table with a live output preview; volume envelope, filter, and filter envelope controls with a plot of both envelopes and the filter's response for the last key played; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; on-screen pitch bend and mod wheels and a sustain pedal button (or hold the space bar), which also follow the MIDI keyboard's; bend range and MIDI channel; a live MIDI monitor |
-| Recorder | Record to the SD card for a set length or until Stop; list of recordings on the card (play on the board, download and plot, save WAV to the PC, delete); mic peak/RMS meters; waveform and spectrum plots |
-| Latency | Live key-to-ears delay estimate with a stage-by-stage breakdown (the firmware part measured on every note), a per-note history plot, and a speaker-distance setting; the total also shows in the status bar on every tab |
+| Effects | Synth volume, limiter and ceiling, DC blocker, chorus, delay, and reverb, with meters before and after the limiter and a *Stop all sound* button |
+| Recorder | Record the microphone or the synth's own output (resampling) to the SD card for a set length or until Stop; list of recordings on the card (play on the board, download and plot, save WAV to the PC, delete); mic peak/RMS meters; waveform and spectrum plots |
+| Latency | Live key-to-ears delay estimate, plus the audio update deadline (worst recent update time, late updates), with a stage-by-stage breakdown (the firmware part measured on every note), a per-note history plot, and a speaker-distance setting; the total also shows in the status bar on every tab |
 | Power | Live INA226 bus voltage, current, and power; 30 s history plots; CSV export |
 | Diagnostics | DAC current test, digital loopback, MIDI timing probe, MIDI raw bytes, each with a PASS/FAIL verdict |
 

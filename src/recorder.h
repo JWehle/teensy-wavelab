@@ -18,7 +18,10 @@ enum class RecorderMode : uint8_t {
 
 // durationMs 0 records until recorderStop(). localTime (seconds since 1970,
 // host local time) sets the board's clock for file names and timestamps.
-protocol::Status recorderStartRecording(uint32_t durationMs, uint32_t localTime);
+// fromSynth: records the synth's output (resampling) instead of the mic,
+// starting at its first sound.
+protocol::Status recorderStartRecording(uint32_t durationMs, uint32_t localTime,
+                                        bool fromSynth = false);
 protocol::Status recorderPlay(const char *name);
 protocol::Status recorderDownload(const char *name);
 protocol::Status recorderList();

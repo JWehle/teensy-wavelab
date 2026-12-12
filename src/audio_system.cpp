@@ -129,7 +129,32 @@ bool AudioLatencyProbe::read(Result &result) {
   return true;
 }
 
+void AudioLatencyProbe::takeDeadlineStats(uint16_t &late, uint16_t &maxUs) {
+  AudioNoInterrupts();
+  late = late_;
+  maxUs = static_cast<uint16_t>(min(maxCycles_ / (F_CPU_ACTUAL / 1000000), 65535UL));
+  late_ = 0;
+  maxCycles_ = 0;
+  AudioInterrupts();
+}
+
+void AudioDeadlineMonitor::update() {
+  AudioLatencyProbe &probe = latencyProbe;
+  const uint32_t cycles = ARM_DWT_CYCCNT - probe.startCycles_;
+  if (cycles > probe.maxCycles_) {
+    probe.maxCycles_ = cycles;
+  }
+  // The half-buffer the DMA sends ended before the block was queued: the
+  // output played silence there and is now half a block behind.
+  const bool half = OutputI2SAccess::samplesLeft() <= AUDIO_BLOCK_SAMPLES;
+  if (half != probe.startHalf_ && probe.late_ < 65535) {
+    probe.late_ = probe.late_ + 1;
+  }
+}
+
 void AudioLatencyProbe::update() {
+  startCycles_ = ARM_DWT_CYCCNT;
+  startHalf_ = OutputI2SAccess::samplesLeft() <= AUDIO_BLOCK_SAMPLES;
   if (!pending_) {
     return;
   }
@@ -157,6 +182,127 @@ void AudioLatencyProbe::update() {
   result_ = {waitUs, waitUs + static_cast<uint32_t>(frames * 1e6f / AUDIO_SAMPLE_RATE_EXACT)};
   ready_ = true;
   pending_ = false;
+}
+
+namespace {
+
+// 2^x for |x| < 100, within 0.002 %: newlib's exp2f is several times slower.
+inline float fastExp2(float x) {
+  const float whole = floorf(x);
+  const float f = x - whole;
+  const float p =
+      1.0f + f * (0.693147f + f * (0.240227f + f * (0.0555041f + f * (0.00961813f +
+                                                                     f * 0.00133336f))));
+  union {
+    float value;
+    int32_t bits;
+  } scale = {};
+  scale.bits = (static_cast<int32_t>(whole) + 127) << 23;
+  return p * scale.value;
+}
+
+// tan(x) for 0 <= x <= 1.42 (a cutoff up to 0.45 of the sample rate), within
+// 0.01 % (Pade approximant): newlib's tanf is several times slower.
+inline float fastTan(float x) {
+  const float x2 = x * x;
+  return x * (945.0f - 105.0f * x2 + x2 * x2) / (945.0f - 420.0f * x2 + 15.0f * x2 * x2);
+}
+
+}  // namespace
+
+void AudioFilterVoice::setMode(Mode mode, float q) {
+  AudioNoInterrupts();
+  if (mode != mode_) {
+    memset(ic1_, 0, sizeof(ic1_));
+    memset(ic2_, 0, sizeof(ic2_));
+  }
+  mode_ = mode;
+  k_ = 1.0f / q;
+  AudioInterrupts();
+}
+
+void AudioFilterVoice::update() {
+  audio_block_t *input = receiveReadOnly(0);
+  audio_block_t *control = receiveReadOnly(1);
+  audio_block_t *output = input ? allocate() : nullptr;
+  if (output == nullptr) {
+    if (input) release(input);
+    if (control) release(control);
+    return;
+  }
+  constexpr int STEP = 16;
+  constexpr float FROM_INT16 = 1.0f / 32768.0f;
+  constexpr float MAX_HZ = 0.45f * AUDIO_SAMPLE_RATE_EXACT;
+  const Mode mode = mode_;
+  const float lastK = k_;
+  const float firstK = 1.0f / 0.7f;
+  const float base = baseHz_;
+  const float octaves = octaves_;
+  // Integrator states in registers; one tight loop per mode.
+  float s1a = ic1_[0], s2a = ic2_[0], s1b = ic1_[1], s2b = ic2_[1];
+  const int16_t *in = input->data;
+  int16_t *out = output->data;
+  for (int start = 0; start < AUDIO_BLOCK_SAMPLES; start += STEP) {
+    const float level = control ? control->data[start + STEP / 2] * FROM_INT16 : 0.0f;
+    const float hz = constrain(base * fastExp2(level * octaves), 20.0f, MAX_HZ);
+    const float g = fastTan(PI * hz / AUDIO_SAMPLE_RATE_EXACT);
+    const float a1 = 1.0f / (1.0f + g * (g + lastK));
+    const float a2 = g * a1;
+    const float a3 = g * a2;
+    const int end = start + STEP;
+// One state-variable stage on x: band v1, low v2 (Zavalishin's TPT form).
+#define SVF_STAGE(x, s1, s2, A1, A2, A3)            \
+  const float v3##s1 = (x) - s2;                     \
+  const float v1##s1 = A1 * s1 + A2 * v3##s1;        \
+  const float v2##s1 = s2 + A2 * s1 + A3 * v3##s1;   \
+  s1 = 2.0f * v1##s1 - s1;                           \
+  s2 = 2.0f * v2##s1 - s2;
+#define SVF_OUT(n, y) out[n] = __SSAT(static_cast<int32_t>((y) * 32768.0f), 16)
+    switch (mode) {
+      case Mode::LowPass:
+        for (int n = start; n < end; ++n) {
+          SVF_STAGE(in[n] * FROM_INT16, s1a, s2a, a1, a2, a3)
+          SVF_OUT(n, v2s1a);
+        }
+        break;
+      case Mode::BandPass:
+        for (int n = start; n < end; ++n) {
+          SVF_STAGE(in[n] * FROM_INT16, s1a, s2a, a1, a2, a3)
+          SVF_OUT(n, v1s1a);
+        }
+        break;
+      case Mode::HighPass:
+        for (int n = start; n < end; ++n) {
+          const float x = in[n] * FROM_INT16;
+          SVF_STAGE(x, s1a, s2a, a1, a2, a3)
+          SVF_OUT(n, x - lastK * v1s1a - v2s1a);
+        }
+        break;
+      case Mode::LowPass24: {
+        // First stage near flat (Q 0.7); the resonance is on the second.
+        const float b1 = 1.0f / (1.0f + g * (g + firstK));
+        const float b2 = g * b1;
+        const float b3 = g * b2;
+        for (int n = start; n < end; ++n) {
+          SVF_STAGE(in[n] * FROM_INT16, s1a, s2a, b1, b2, b3)
+          SVF_STAGE(v2s1a, s1b, s2b, a1, a2, a3)
+          SVF_OUT(n, v2s1b);
+        }
+        break;
+      }
+    }
+#undef SVF_STAGE
+#undef SVF_OUT
+  }
+  // No denormals as the states decay.
+  ic1_[0] = fabsf(s1a) < 1e-20f ? 0.0f : s1a;
+  ic2_[0] = fabsf(s2a) < 1e-20f ? 0.0f : s2a;
+  ic1_[1] = fabsf(s1b) < 1e-20f ? 0.0f : s1b;
+  ic2_[1] = fabsf(s2b) < 1e-20f ? 0.0f : s2b;
+  transmit(output);
+  release(output);
+  release(input);
+  if (control) release(control);
 }
 
 void AudioLiveGain::update() {
@@ -187,35 +333,57 @@ void AudioLiveGain::update() {
   }
 }
 
-void AudioCaptureRing::start(AudioRingBuffer *ring, uint32_t limit) {
+void AudioCaptureRing::start(AudioRingBuffer *ring, uint32_t limit, bool fromFirstSound) {
   AudioNoInterrupts();
   ring_ = ring;
   captured_ = 0;
   dropped_ = 0;
   limit_ = limit;
+  waiting_ = fromFirstSound;
+  fillGaps_ = fromFirstSound;
   active_ = true;
   AudioInterrupts();
 }
 
+void AudioCaptureRing::store(const int16_t *samples, uint32_t count) {
+  if (limit_ > 0) {
+    count = min(count, limit_ - captured_);
+  }
+  if (ring_->space() >= count) {
+    ring_->push(samples, count);
+    captured_ = captured_ + count;
+  } else {
+    dropped_ = dropped_ + 1;  // loop() fell more than a ring behind
+  }
+  if (limit_ > 0 && captured_ >= limit_) {
+    active_ = false;
+  }
+}
+
 void AudioCaptureRing::update() {
+  static const int16_t silence[AUDIO_BLOCK_SAMPLES] = {};
   audio_block_t *block = receiveReadOnly(0);
-  if (block == nullptr) {
+  if (!active_) {
+    if (block) {
+      release(block);
+    }
     return;
   }
-  if (active_) {
-    uint32_t count = AUDIO_BLOCK_SAMPLES;
-    if (limit_ > 0) {
-      count = min(count, limit_ - captured_);
+  if (block == nullptr) {
+    if (fillGaps_ && !waiting_) {
+      store(silence, AUDIO_BLOCK_SAMPLES);
     }
-    if (ring_->space() >= count) {
-      ring_->push(block->data, count);
-      captured_ = captured_ + count;
-    } else {
-      dropped_ = dropped_ + 1;  // loop() fell more than a ring behind
+    return;
+  }
+  uint32_t start = 0;
+  if (waiting_) {
+    while (start < AUDIO_BLOCK_SAMPLES && block->data[start] == 0) {
+      ++start;
     }
-    if (limit_ > 0 && captured_ >= limit_) {
-      active_ = false;
-    }
+    waiting_ = start == AUDIO_BLOCK_SAMPLES;
+  }
+  if (start < AUDIO_BLOCK_SAMPLES) {
+    store(block->data + start, AUDIO_BLOCK_SAMPLES - start);
   }
   release(block);
 }
@@ -262,7 +430,6 @@ AudioInputI2S microphoneInput;
 AudioInputAnalog analogInput(A0);  // pin 14
 AudioAmplifier micBoost;
 AudioAmplifier analogLevel;
-AudioAnalyzePeak analogPeak;
 AudioSynthWaveformDc carrierShape;
 AudioSynthWaveform voiceFm[VOICE_COUNT];
 AudioSynthSample fmSamples[VOICE_COUNT];
@@ -279,22 +446,24 @@ AudioEffectMultiply voiceAmMultiply[VOICE_COUNT];
 AudioSynthWaveformDc filterEnvelopeLevel;
 AudioEffectEnvelope filterEnvelopes[VOICE_COUNT];
 AudioFilterLadder voiceLadders[VOICE_COUNT];
-AudioFilterStateVariable voiceFilters[VOICE_COUNT];
-AudioFilterStateVariable voiceFilters2[VOICE_COUNT];  // second stage of the 24 dB low-pass
+AudioFilterVoice voiceFilters[VOICE_COUNT];
 AudioEffectEnvelope voiceEnvelopes[VOICE_COUNT];
-AudioMixer4 voiceMixerLow;   // voices 0-3
-AudioMixer4 voiceMixerHigh;  // voices 4-7
-AudioMixer4 voiceMixerAll;
+AudioMasterBus masterBus;  // after the voices: same update, no added latency
 AudioPlayRing sdPlayback;
 AudioSynthWaveformSine testSine;
+AudioMixer4 outputMixerLeft;
+AudioMixer4 outputMixerRight;
+AudioOutputI2S i2sOutput;
+// After the output: they don't hold up the block the output just queued.
+AudioDeadlineMonitor deadlineMonitor;
+AudioMasterReverb masterReverb;  // its sound reaches the bus one update later
+// Nothing here feeds the output: recording and level meters.
 AudioCaptureRing sdCapture;
 AudioRecordQueue microphoneRecordQueue;
 AudioRecordQueue loopbackRightQueue;
 AudioAnalyzePeak microphonePeak;
 AudioAnalyzeRMS microphoneRms;
-AudioMixer4 outputMixerLeft;
-AudioMixer4 outputMixerRight;
-AudioOutputI2S i2sOutput;
+AudioAnalyzePeak analogPeak;
 
 // Per-voice wiring is made in audioSetup().
 AudioConnection fmToCarrier[VOICE_COUNT];
@@ -306,27 +475,19 @@ AudioConnection envelopeInputs[VOICE_COUNT];  // AM stage or filter -> envelope
 AudioConnection levelToFilterEnvelopes[VOICE_COUNT];
 AudioConnection filterEnvelopeToLadders[VOICE_COUNT];
 AudioConnection filterEnvelopeToFilters[VOICE_COUNT];
-AudioConnection filterEnvelopeToFilters2[VOICE_COUNT];
-AudioConnection filterStages[VOICE_COUNT];  // first stage -> second (24 dB low-pass)
 AudioConnection liveCarrierInputs[VOICE_COUNT];
 AudioConnection liveFmInputs[VOICE_COUNT];
 AudioConnection liveAmInputs[VOICE_COUNT];
 AudioConnection micToBoost(microphoneInput, 0, micBoost, 0);
 AudioConnection analogToLevel(analogInput, 0, analogLevel, 0);
 AudioConnection analogToPeak(analogLevel, 0, analogPeak, 0);
-AudioConnection envToMix0(voiceEnvelopes[0], 0, voiceMixerLow, 0);
-AudioConnection envToMix1(voiceEnvelopes[1], 0, voiceMixerLow, 1);
-AudioConnection envToMix2(voiceEnvelopes[2], 0, voiceMixerLow, 2);
-AudioConnection envToMix3(voiceEnvelopes[3], 0, voiceMixerLow, 3);
-AudioConnection envToMix4(voiceEnvelopes[4], 0, voiceMixerHigh, 0);
-AudioConnection envToMix5(voiceEnvelopes[5], 0, voiceMixerHigh, 1);
-AudioConnection envToMix6(voiceEnvelopes[6], 0, voiceMixerHigh, 2);
-AudioConnection envToMix7(voiceEnvelopes[7], 0, voiceMixerHigh, 3);
-AudioConnection lowToAll(voiceMixerLow, 0, voiceMixerAll, 0);
-AudioConnection highToAll(voiceMixerHigh, 0, voiceMixerAll, 1);
+AudioConnection voiceToBus[VOICE_COUNT];
 
-AudioConnection synthToLeft(voiceMixerAll, 0, outputMixerLeft, MIX_SYNTH);
-AudioConnection synthToRight(voiceMixerAll, 0, outputMixerRight, MIX_SYNTH);
+AudioConnection busToReverb(masterBus, AudioMasterBus::OUT_REVERB_SEND, masterReverb, 0);
+AudioConnection reverbToBusLeft(masterReverb, 0, masterBus, AudioMasterBus::WET_LEFT);
+AudioConnection reverbToBusRight(masterReverb, 1, masterBus, AudioMasterBus::WET_RIGHT);
+AudioConnection synthToLeft(masterBus, 0, outputMixerLeft, MIX_SYNTH);
+AudioConnection synthToRight(masterBus, 1, outputMixerRight, MIX_SYNTH);
 AudioConnection playbackToLeft(sdPlayback, 0, outputMixerLeft, MIX_PLAYBACK);
 AudioConnection playbackToRight(sdPlayback, 0, outputMixerRight, MIX_PLAYBACK);
 AudioConnection testSineToLeft(testSine, 0, outputMixerLeft, MIX_TEST_SINE);
@@ -334,7 +495,7 @@ AudioConnection testSineToRight(testSine, 0, outputMixerRight, MIX_TEST_SINE);
 AudioConnection mixerToLeft(outputMixerLeft, 0, i2sOutput, 0);
 AudioConnection mixerToRight(outputMixerRight, 0, i2sOutput, 1);
 
-AudioConnection micToCapture(microphoneInput, 0, sdCapture, 0);
+AudioConnection captureInput(microphoneInput, 0, sdCapture, 0);
 AudioConnection micToRecordQueue(microphoneInput, 0, microphoneRecordQueue, 0);
 AudioConnection micToPeak(microphoneInput, 0, microphonePeak, 0);
 AudioConnection micToRms(microphoneInput, 0, microphoneRms, 0);
@@ -351,21 +512,13 @@ void audioSetup() {
     levelToFilterEnvelopes[i].connect(filterEnvelopeLevel, 0, filterEnvelopes[i], 0);
     filterEnvelopeToLadders[i].connect(filterEnvelopes[i], 0, voiceLadders[i], 1);
     filterEnvelopeToFilters[i].connect(filterEnvelopes[i], 0, voiceFilters[i], 1);
-    filterEnvelopeToFilters2[i].connect(filterEnvelopes[i], 0, voiceFilters2[i], 1);
     liveCarrierInputs[i].connect(micBoost, 0, liveCarriers[i], 0);
     liveFmInputs[i].connect(micBoost, 0, liveFms[i], 0);
     liveAmInputs[i].connect(micBoost, 0, liveAms[i], 0);
+    voiceToBus[i].connect(voiceEnvelopes[i], 0, masterBus, i);
   }
   micBoost.gain(MIC_GAIN);
   analogLevel.gain(ANALOG_GAIN);
-  for (int i = 0; i < 4; ++i) {
-    voiceMixerLow.gain(i, 1.0f);
-    voiceMixerHigh.gain(i, 1.0f);
-  }
-  voiceMixerAll.gain(0, 1.0f);
-  voiceMixerAll.gain(1, 1.0f);
-  voiceMixerAll.gain(2, 0.0f);
-  voiceMixerAll.gain(3, 0.0f);
 
   // Mixer inputs default to gain 1.0: set every one explicitly.
   AudioMixer4 *outputs[] = {&outputMixerLeft, &outputMixerRight};

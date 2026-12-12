@@ -90,6 +90,27 @@ class Tester:
         values.update(overrides)
         return self.command(Cmd.SET_FILTER, **values)
 
+    MASTER_DEFAULTS = dict(volume=1.0, dc_block=0, limiter=1, ceiling_db=0.0, chorus_on=0,
+                           chorus_rate_hz=0.8, chorus_depth=0.5, chorus_mix=0.5, delay_on=0,
+                           delay_ms=350.0, delay_feedback=0.35, delay_tone=0.6, delay_mix=0.3,
+                           delay_ping_pong=1, reverb_on=0, reverb_size=0.6,
+                           reverb_damping=0.5, reverb_mix=0.25)
+
+    def master(self, **overrides) -> List[tp.Event]:
+        values = dict(self.MASTER_DEFAULTS)
+        values.update(overrides)
+        return self.command(Cmd.SET_MASTER, **values)
+
+    def peaks(self, seconds: float) -> Dict[str, float]:
+        """The highest bus and output peaks and limiter reduction over a time."""
+        self.link.send(Cmd.SET_TELEMETRY, period_ms=50)
+        samples = [e.fields for e in self.collect(seconds) if e.type == Evt.TELEMETRY]
+        result = {key: max((x[key] for x in samples), default=0.0)
+                  for key in ("bus_peak", "output_peak", "limiter_db", "audio_cpu_max",
+                              "update_max_us")}
+        result["late_updates"] = sum(x["late_updates"] for x in samples)
+        return result
+
     def note_latencies(self, notes: int = 60) -> List[float]:
         """Plays quick notes; returns the firmware's note-on-to-DAC times in ms."""
         latencies = []
@@ -111,6 +132,7 @@ class Tester:
         self.command(Cmd.SET_ENVELOPE, attack_ms=5.0, decay_ms=100.0, sustain=1.0,
                      release_ms=30.0)
         self.filter(type=tp.FilterType.OFF)
+        self.master()
         self.command(Cmd.SET_MIDI_OPTIONS, bend_range=2, midi_channel=0)
 
     def quiet(self) -> None:
@@ -270,6 +292,38 @@ class Tester:
                        cpu < limit)
             self.link.send(Cmd.ALL_NOTES_OFF)
             self.collect(0.3)
+        # The filters filter: a sine 3.3 octaves from a fixed cutoff.
+        self.section(0, shape=tp.Shape.SINE, frequency_from_midi=1, frequency=1.0,
+                     level_source=tp.LevelSource.FIXED, level=1.0)
+
+        def level(note: int, **f) -> float:
+            if f:
+                self.filter(key_track=0.0, env_octaves=0.0, sustain=1.0, resonance=0.0, **f)
+            else:
+                self.filter(type=tp.FilterType.OFF)
+            self.link.send(Cmd.NOTE_ON, note=note, velocity=100)
+            self.collect(0.15)
+            peak = self.peaks(0.3)["bus_peak"]
+            self.link.send(Cmd.ALL_NOTES_OFF)
+            self.collect(0.15)
+            return peak
+
+        for kind, note, cutoff, label in (
+                (tp.FilterType.LOW_PASS, 95, 200.0, "low-pass 12 dB"),
+                (tp.FilterType.LOW_PASS_24, 95, 200.0, "low-pass 24 dB"),
+                (tp.FilterType.HIGH_PASS, 43, 2000.0, "high-pass")):
+            dry, wet = level(note), level(note, type=kind, cutoff_hz=cutoff)
+            drop = 20 * math.log10(max(wet, 1e-6) / max(dry, 1e-6))
+            want = -50.0 if kind == tp.FilterType.LOW_PASS_24 else -30.0
+            self.check(f"{label} cuts 3.3 octaves past the cutoff by over {-want:.0f} dB",
+                       drop < want, f"{drop:.1f} dB")
+            passed = level(72 if kind == tp.FilterType.HIGH_PASS else 48, type=kind,
+                           cutoff_hz=200.0 if kind == tp.FilterType.HIGH_PASS else 2000.0)
+            base = level(72 if kind == tp.FilterType.HIGH_PASS else 48)
+            self.check(f"{label} passes the other side", passed > 0.8 * base,
+                       f"{20 * math.log10(max(passed, 1e-6) / max(base, 1e-6)):.1f} dB")
+        self.default_patch()
+
         # Latency with 7 notes held through the 24 dB filter, tapping the 8th.
         self.filter(type=tp.FilterType.LOW_PASS_24, sustain=1.0)
         for n in range(7):
@@ -302,6 +356,131 @@ class Tester:
         t = self.telemetry()
         self.check("quick taps with the filter on don't stick", t.get("voices_sounding") == 0,
                    f"still sounding {t.get('voices_sounding', 0):08b}")
+        self.default_patch()
+
+    def master_bus(self) -> None:
+        print("Master bus and effects")
+        self.quiet()
+        events = self.master()
+        settings = next((e for e in events if e.type == Evt.SETTINGS), None)
+        self.check("master settings accepted", self.status(events, Cmd.SET_MASTER) == Status.OK
+                   and settings is not None and settings["master"]["limiter"] is True)
+        for label, bad in (("volume 1.5", dict(volume=1.5)), ("delay 1200 ms", dict(delay_ms=1200.0)),
+                           ("ping-pong 700 ms", dict(delay_ms=700.0, delay_ping_pong=1)),
+                           ("feedback 0.99", dict(delay_feedback=0.99)),
+                           ("ceiling +3 dB", dict(ceiling_db=3.0))):
+            if self.status(self.master(**bad), Cmd.SET_MASTER) != Status.BAD_REQUEST:
+                self.check(f"master {label} rejected", False)
+                break
+        else:
+            self.check("out-of-range master values rejected", True)
+
+        # Four full-scale sines sum to about 4x full scale.
+        self.section(0, shape=tp.Shape.SINE, frequency_from_midi=1, frequency=1.0, level=2.97)
+
+        def chord(seconds: float = 0.6) -> Dict[str, float]:
+            for n in (48, 52, 55, 60):
+                self.link.send(Cmd.NOTE_ON, note=n, velocity=100)
+            self.collect(0.1)
+            result = self.peaks(seconds)
+            self.link.send(Cmd.ALL_NOTES_OFF)
+            self.collect(0.2)
+            return result
+
+        p = chord()
+        self.check("limiter holds a 4-note full-scale chord at full scale",
+                   p["bus_peak"] > 2.0 and p["output_peak"] <= 1.0 and p["limiter_db"] > 3.0,
+                   f"bus {p['bus_peak']:.2f}, out {p['output_peak']:.2f}, "
+                   f"reduction {p['limiter_db']:.1f} dB")
+        self.master(ceiling_db=-6.0)
+        p = chord()
+        self.check("ceiling -6 dB caps the output at half scale", p["output_peak"] <= 0.502,
+                   f"out {p['output_peak']:.3f}")
+        self.master(limiter=0)
+        p = chord()
+        self.check("limiter off: the chord clips at full scale",
+                   p["output_peak"] >= 0.999 and p["limiter_db"] == 0.0,
+                   f"out {p['output_peak']:.3f}")
+
+        def single(**master) -> Dict[str, float]:
+            self.master(**master)
+            self.link.send(Cmd.NOTE_ON, note=60, velocity=100)
+            self.collect(0.1)
+            result = self.peaks(0.4)
+            self.link.send(Cmd.ALL_NOTES_OFF)
+            self.collect(0.2)
+            return result
+
+        self.section(0, shape=tp.Shape.SINE, frequency_from_midi=1, frequency=1.0, level=0.75)
+        full, half = single()["bus_peak"], single(volume=0.5)["bus_peak"]
+        self.check("volume 50 % halves the level", abs(half / max(full, 1e-6) - 0.5) < 0.03,
+                   f"{full:.3f} -> {half:.3f}")
+
+        def tail(**master) -> float:
+            """Output peak 0.15-0.5 s after a short note ends (its release is 30 ms)."""
+            self.master(**master)
+            self.link.send(Cmd.NOTE_ON, note=60, velocity=100)
+            time.sleep(0.08)
+            self.link.send(Cmd.NOTE_OFF, note=60)
+            self.collect(0.15)
+            return self.peaks(0.35)["output_peak"]
+
+        dry = tail()
+        self.check("dry: silent after the release", dry < 0.002, f"peak {dry:.4f}")
+        echo = tail(delay_on=1, delay_ms=300.0, delay_feedback=0.5, delay_mix=1.0)
+        self.check("delay: echoes after the note ends", echo > 0.05, f"peak {echo:.3f}")
+        room = tail(reverb_on=1, reverb_mix=1.0, reverb_size=0.8)
+        self.check("reverb: rings after the note ends", room > 0.01, f"peak {room:.3f}")
+        self.master(delay_on=1, delay_ms=300.0, delay_feedback=0.9, delay_mix=1.0,
+                    reverb_on=1, reverb_mix=1.0, reverb_size=1.0)
+        self.link.send(Cmd.NOTE_ON, note=60, velocity=100)
+        time.sleep(0.1)
+        self.link.send(Cmd.NOTE_OFF, note=60)
+        self.collect(0.2)
+        self.link.send(Cmd.STOP_AUDIO)
+        self.collect(0.1)
+        cut = self.peaks(0.4)["output_peak"]
+        self.check("Stop all sound cuts the effect tails", cut < 0.002, f"peak {cut:.4f}")
+
+        # Every effect on, 8 voices with FM and AM: CPU and latency.
+        everything = dict(dc_block=1, chorus_on=1, delay_on=1, reverb_on=1)
+        self.master(**everything)
+        self.default_patch()
+        self.master(**everything)
+        self.section(1, shape=tp.Shape.SINE, frequency=5.0, level=0.02)
+        self.section(2, shape=tp.Shape.SINE, frequency=6.0, level=0.3)
+        self.filter(type=tp.FilterType.LOW_PASS_24, sustain=1.0)
+        for n in range(8):
+            self.link.send(Cmd.NOTE_ON, note=48 + 3 * n, velocity=90)
+        self.collect(0.25)
+        p = self.peaks(1.5)
+        cpu = p["audio_cpu_max"]
+        self.link.send(Cmd.ALL_NOTES_OFF)
+        print(f"        8 voices, FM + AM, 24 dB filter, every effect   CPU max {cpu:5.1f} %   "
+              f"update to DAC queue max {p['update_max_us']} us")
+        self.check("full patch: 8 voices under 30 % CPU", cpu < 30.0)
+        # Each update must queue its block within about 0.25 ms of starting, or
+        # the output falls half a block (0.7 ms) behind while sound plays on.
+        self.check("full patch: no audio update misses the DAC deadline",
+                   p["late_updates"] == 0, f"{p['late_updates']} late")
+        self.filter(type=tp.FilterType.OFF)
+        self.collect(0.3)
+        latencies = self.note_latencies(40)
+        if latencies:
+            print(f"        every effect on: note-on to DAC median "
+                  f"{latencies[len(latencies) // 2]:.2f} ms, max {latencies[-1]:.2f} ms")
+        # Without effects the max is 2.38 ms. One slow audio update (say, clearing a
+        # buffer) leaves the output a half block behind while sound keeps streaming,
+        # which shows up here as a max near 2.95 ms.
+        self.check("effects add no latency (max under 2.5 ms)",
+                   bool(latencies) and latencies[-1] < 2.5)
+        # Once the tails have died away the bus stops computing.
+        self.master(**everything, delay_feedback=0.2, reverb_size=0.3)  # tails about 4 s
+        self.collect(5.0)
+        self.link.send(Cmd.SET_TELEMETRY, period_ms=100)
+        self.collect(0.25)
+        idle = self.peaks(0.6)["audio_cpu_max"]
+        self.check("effects on but silent: idle CPU under 5 %", idle < 5.0, f"{idle:.1f} %")
         self.default_patch()
 
     def performance(self) -> None:
@@ -355,7 +534,7 @@ class Tester:
 
     def record(self, ms: int) -> Optional[Dict]:
         local = calendar.timegm(time.localtime())
-        self.link.send(Cmd.RECORD_START, duration_ms=ms, local_time=local)
+        self.link.send(Cmd.RECORD_START, duration_ms=ms, local_time=local, source=0)
         events = self.collect(ms / 1000 + 4, lambda e: e.type == Evt.RECORDING_DONE)
         done = next((e for e in events if e.type == Evt.RECORDING_DONE), None)
         return done.fields if done else None
@@ -383,7 +562,7 @@ class Tester:
             self.check("microphone data present", done["peak"] > 0, f"peak {done['peak']}")
 
             self.link.send(Cmd.RECORD_START, duration_ms=0,
-                           local_time=calendar.timegm(time.localtime()) + 2)
+                           local_time=calendar.timegm(time.localtime()) + 2, source=0)
             time.sleep(1.0)
             self.link.send(Cmd.STOP_AUDIO)
             events = self.collect(3, lambda e: e.type == Evt.RECORDING_DONE)
@@ -408,6 +587,40 @@ class Tester:
             events = self.collect(6, lambda e: e.type == Evt.RECORDING_END)
             received = sum(len(e.raw) // 2 for e in events if e.type == Evt.RECORDING_CHUNK)
             self.check("download delivers every sample", received == 88200, str(received))
+
+            # Resampling: record the synth from its first sound.
+            self.link.send(Cmd.RECORD_START, duration_ms=500,
+                           local_time=calendar.timegm(time.localtime()) + 4,
+                           source=tp.RecordSource.SYNTH)
+            time.sleep(0.4)  # silence first: the recording must not start yet
+            self.link.send(Cmd.NOTE_ON, note=69, velocity=100)
+            time.sleep(0.2)
+            self.link.send(Cmd.NOTE_OFF, note=69)
+            events = self.collect(3, lambda e: e.type == Evt.RECORDING_DONE)
+            synth = next((e for e in events if e.type == Evt.RECORDING_DONE), None)
+            if self.check("synth resample finishes", synth is not None):
+                made.append(synth["name"])
+                self.check("resample is named syn_… and lasts 0.5 s",
+                           synth["name"].startswith("syn_") and synth["samples"] == 22050,
+                           f"{synth['name']}, {synth['samples']} samples")
+                self.check("resample has the note in it", synth["peak"] > 2000,
+                           f"peak {synth['peak']}")
+                self.link.send(Cmd.DOWNLOAD_FILE, name=synth["name"])
+                events = self.collect(4, lambda e: e.type == Evt.RECORDING_END)
+                raw = b"".join(e.raw for e in events if e.type == Evt.RECORDING_CHUNK)
+                first = int.from_bytes(raw[:2], "little", signed=True) if raw else 0
+                # The first sample of a square wave's attack is small but not zero.
+                self.check("resample starts at the note: no leading silence",
+                           first != 0 and len(raw) == 44100, f"first sample {first}")
+            self.link.send(Cmd.RECORD_START, duration_ms=0,
+                           local_time=calendar.timegm(time.localtime()) + 6,
+                           source=tp.RecordSource.SYNTH)
+            time.sleep(0.5)
+            self.link.send(Cmd.STOP_AUDIO)
+            events = self.collect(3, lambda e: e.type == Evt.RECORDING_DONE)
+            empty = next((e for e in events if e.type == Evt.RECORDING_DONE), None)
+            self.check("resample stopped before any sound saves nothing",
+                       empty is not None and empty["samples"] == 0)
 
             if len(made) > 1:
                 events = self.command(Cmd.LOAD_SECTION_RECORDING, wait=3, section=0, name=made[1])
@@ -457,6 +670,7 @@ class Tester:
         self.command(Cmd.SET_ENVELOPE, attack_ms=123.0, decay_ms=50.0, sustain=0.5,
                      release_ms=456.0)
         self.filter(cutoff_hz=777.0)
+        self.master(volume=0.6, reverb_on=1, delay_ms=222.0)
         self.section(1, level=0.07, frequency=7.0)
         self.command(Cmd.SET_MIDI_OPTIONS, bend_range=5, midi_channel=9)
         events = self.command(Cmd.SAVE_PRESET, wait=2, name=name)
@@ -473,7 +687,9 @@ class Tester:
             and settings["sections"][1]["frequency"] == 7.0
             and settings["decay_ms"] == 50.0 and settings["sustain"] == 0.5
             and settings["filter"]["type"] == tp.FilterType.LADDER
-            and settings["filter"]["cutoff_hz"] == 777.0)
+            and settings["filter"]["cutoff_hz"] == 777.0
+            and abs(settings["master"]["volume"] - 0.6) < 1e-6
+            and settings["master"]["reverb_on"] and settings["master"]["delay_ms"] == 222.0)
         self.check("preset restores every value", restored)
         self.link.send(Cmd.LIST_PRESETS)
         events = self.collect(3, lambda e: e.type == Evt.PRESET_LIST_END)
@@ -526,6 +742,7 @@ def main() -> int:
         tester.midi_controls()
         tester.performance()
         tester.filters()
+        tester.master_bus()
         tester.live_inputs()
         if not args.skip_sd:
             tester.sd_card()

@@ -9,7 +9,7 @@
 
 namespace protocol {
 
-constexpr uint32_t VERSION = 9;
+constexpr uint32_t VERSION = 10;
 
 // Recording file names (no folder), NUL-padded.
 constexpr size_t NAME_LENGTH = 40;
@@ -28,6 +28,7 @@ enum class Command : uint8_t {
   TestSound = 0x17,
   SetMidiOptions = 0x18,
   MidiInject = 0x19,
+  SetMaster = 0x1A,
   RecordStart = 0x20,
   PlayFile = 0x21,
   DownloadFile = 0x22,
@@ -134,6 +135,27 @@ struct __attribute__((packed)) FilterWire {
   float sustain;       // 0..1
   float releaseMs;
 };
+// Master volume, output safety, and effects. 54 bytes.
+struct __attribute__((packed)) MasterWire {
+  float volume;         // 0..1
+  uint8_t dcBlock;
+  uint8_t limiter;
+  float ceilingDb;      // -24..0
+  uint8_t chorusOn;
+  float chorusRateHz;   // 0.05..5
+  float chorusDepth;    // 0..1
+  float chorusMix;      // 0..1
+  uint8_t delayOn;
+  float delayMs;        // 10..1000 (ping-pong: at most 500)
+  float delayFeedback;  // 0..0.95
+  float delayTone;      // 0..1
+  float delayMix;       // 0..1
+  uint8_t delayPingPong;
+  uint8_t reverbOn;
+  float reverbSize;     // 0..1
+  float reverbDamping;  // 0..1
+  float reverbMix;      // 0..1
+};
 struct __attribute__((packed)) NoteOnBody {
   uint8_t note;
   uint8_t velocity;
@@ -144,6 +166,7 @@ struct __attribute__((packed)) NoteOffBody {
 struct __attribute__((packed)) RecordStartBody {
   uint32_t durationMs;  // 0 = record until StopAudio
   uint32_t localTime;   // host clock, seconds since 1970 in local time; names the file
+  uint8_t source;       // 0 microphone, 1 synth output (from its first sound)
 };
 struct __attribute__((packed)) FileNameBody {
   char name[NAME_LENGTH];
@@ -184,6 +207,7 @@ struct __attribute__((packed)) SettingsBody {
   float decayMs;        // volume envelope, with attackMs and releaseMs above
   float sustain;
   FilterWire filter;
+  MasterWire master;
 };
 
 struct __attribute__((packed)) AckBody {
@@ -214,6 +238,11 @@ struct __attribute__((packed)) TelemetryBody {
   uint8_t sustain;         // 1 = pedal down
   uint32_t loopMaxUs;      // longest loop() pass since the last telemetry packet
   uint16_t loopAvgUs;      // average loop() pass since the last telemetry packet
+  float busPeak;           // synth before the limiter, 1 = full scale (can exceed 1)
+  float outputPeak;        // synth after the limiter
+  float limiterDb;         // the limiter's largest gain reduction, dB
+  uint16_t lateUpdates;    // audio updates that missed the DAC's deadline
+  uint16_t updateMaxUs;    // longest time from an update's start to queuing its block
 };
 
 // Sent for each audio update that starts a note (notes struck together share

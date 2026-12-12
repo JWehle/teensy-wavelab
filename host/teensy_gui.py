@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (
 )
 
 import teensy_protocol as tp
+from effects import EffectsPanel
 from envelope_filter import EnvelopeFilterPanel, envelope_curve, filter_response, voice_cutoff
 from modulation import LIVE_SHAPES, ModulationTable, simulate
 from teensy_protocol import Cmd, Evt, Status
@@ -799,8 +800,16 @@ class RecorderTab(QWidget):
         self._select_after_list: Optional[str] = None
         layout = QVBoxLayout(self)
 
-        record_box = QGroupBox("Record from the microphone to the SD card")
+        record_box = QGroupBox("Record to the SD card")
         record_row = QHBoxLayout(record_box)
+        self.source = QComboBox()
+        self.source.addItem("Microphone", int(tp.RecordSource.MICROPHONE))
+        self.source.addItem("Synth output (resample)", int(tp.RecordSource.SYNTH))
+        self.source.setToolTip(
+            "Synth output records what you play, after the effects and limiter, starting "
+            "exactly at the first sound (no silence before it). Record 1 s or less of a note "
+            "and it can be loaded as a Recording waveform, like a sampler.")
+        record_row.addWidget(self.source)
         record_row.addWidget(QLabel("Length"))
         self.length_edit = QLineEdit()
         self.length_edit.setPlaceholderText("until Stop")
@@ -907,7 +916,7 @@ class RecorderTab(QWidget):
         # The board names the file from this clock (local time).
         local_time = calendar.timegm(time.localtime())
         self.app.send(Cmd.RECORD_START, duration_ms=int(round(seconds * 1000)),
-                      local_time=local_time)
+                      local_time=local_time, source=self.source.currentData())
 
     def selected_name(self) -> Optional[str]:
         rows = self.table.selectionModel().selectedRows()
@@ -980,11 +989,19 @@ class RecorderTab(QWidget):
             meter.setFormat(f"{20 * np.log10(level):.0f} dBFS" if level > 1e-6 else "−∞")
 
     def recording_started(self, e: Dict) -> None:
-        self.info.setText(f"Recording to {e['name']} …")
+        if self.source.currentData() == tp.RecordSource.SYNTH:
+            self.info.setText(f"Recording to {e['name']}: starts when the synth makes a sound. "
+                              f"Play a note (MIDI keyboard, or the Synth tab).")
+        else:
+            self.info.setText(f"Recording to {e['name']} …")
 
     def recording_done(self, e: Dict) -> None:
         result = tp.RecordingResult(e["result"])
         seconds = e["samples"] / 44100
+        if e["samples"] == 0 and result != tp.RecordingResult.NO_MIC_DATA:
+            self.info.setText("Nothing recorded: the synth made no sound before Stop.")
+            self.progress.setFormat("idle")
+            return
         if result == tp.RecordingResult.NO_MIC_DATA:
             self.info.setText("Recording failed: no I2S data from the microphone. "
                               "Check SD → pin 8, SCK → 21, WS → 20.")
@@ -1166,6 +1183,9 @@ class LatencyTab(QWidget):
     SPEED_OF_SOUND_M_PER_MS = 0.343
     NOTES_KEPT = 300
     GOOD_MS, OK_MS = 7.0, 10.0      # colour thresholds for the total
+    # Measured: an audio update starts about 0.45 ms into the DAC's half-buffer,
+    # leaving about 250 us to queue its block before that half ends.
+    UPDATE_BUDGET_US = 250
 
     def __init__(self, app: "MainWindow"):
         super().__init__()
@@ -1181,11 +1201,24 @@ class LatencyTab(QWidget):
         self.typical = big_label()
         self.worst = big_label()
         self.firmware = big_label()
+        self.deadline = big_label()
+        self.deadline_detail = QLabel("")
+        self.deadline_detail.setWordWrap(True)
+        self.deadlines: Deque = collections.deque(maxlen=100)  # (late, max_us) per packet
         for title, label in (("Key → your ears, typical", self.typical),
                              ("Key → your ears, worst", self.worst),
-                             ("Last note, inside the Teensy", self.firmware)):
+                             ("Last note, inside the Teensy", self.firmware),
+                             ("Audio update deadline", self.deadline)):
             box = QGroupBox(title)
-            QVBoxLayout(box).addWidget(label)
+            box_layout = QVBoxLayout(box)
+            box_layout.addWidget(label)
+            if label is self.deadline:
+                box_layout.addWidget(self.deadline_detail)
+                box.setToolTip(
+                    "Each audio update must hand its block to the DAC within about "
+                    f"{self.UPDATE_BUDGET_US} us of starting. One that runs late makes the "
+                    "output play half a block (0.7 ms) later for as long as sound keeps "
+                    "playing. Heavy settings (the ladder filter) cause this.")
             readouts.addWidget(box)
         layout.addLayout(readouts)
 
@@ -1244,6 +1277,16 @@ class LatencyTab(QWidget):
     def telemetry(self, t: Dict) -> None:
         self.loop_avg_ms = t["loop_avg_us"] / 1000
         self.loop_max.append(t["loop_max_us"] / 1000)
+        self.deadlines.append((t["late_updates"], t["update_max_us"]))
+        late = sum(d[0] for d in self.deadlines)
+        worst = max(d[1] for d in self.deadlines)
+        self.deadline.setText(f"{worst} µs")
+        colour = ("#ff6b6b" if late else "#ffcc4d" if worst > 0.85 * self.UPDATE_BUDGET_US
+                  else "#4cd97b")
+        self.deadline.setStyleSheet(f"color: {colour}")
+        self.deadline_detail.setText(
+            f"{late} late recently: +0.7 ms while sound plays" if late else
+            f"of about {self.UPDATE_BUDGET_US} µs (worst recently)")
 
     def set_attack(self, attack_ms: float) -> None:
         if attack_ms != self.attack_ms:
@@ -1611,12 +1654,18 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.synth = SynthTab(self)
+        self.effects = EffectsPanel()
+        self._master_sender = ThrottledSender(
+            lambda: self.send(Cmd.SET_MASTER, **self.effects.values()))
+        self.effects.changed.connect(self._master_sender.trigger)
+        self.effects.panic.connect(lambda: self.send(Cmd.STOP_AUDIO))
         self.recorder = RecorderTab(self)
         self.power = PowerTab(self)
         self.latency_status = QLabel("")
         self.latency = LatencyTab(self)
         self.diagnostics = DiagnosticsTab(self)
         self.tabs.addTab(self.synth, "Synth")
+        self.tabs.addTab(self.effects, "Effects")
         self.tabs.addTab(self.recorder, "Recorder")
         self.tabs.addTab(self.latency, "Latency")
         self.tabs.addTab(self.power, "Power")
@@ -1768,6 +1817,7 @@ class MainWindow(QMainWindow):
             self.recorder.telemetry(e.fields)
             self.power.telemetry(e.fields)
             self.latency.telemetry(e.fields)
+            self.effects.telemetry(e.fields)
             self.synth.voice_leds.set_masks(e["voices_sounding"], e["voices_held"])
             self.audio_status.setText(
                 f"audio CPU {e['audio_cpu']:.1f}% (max {e['audio_cpu_max']:.1f}%)   "
@@ -1799,6 +1849,8 @@ class MainWindow(QMainWindow):
             self.latency.note_latency(e.fields)
         elif kind == Evt.SETTINGS:
             self.synth.apply_settings(e.fields)
+            if not self._master_sender.busy():  # a reply to an older value: see ThrottledSender
+                self.effects.apply(e["master"])
             self.latency.set_attack(e["attack_ms"])
         elif kind == Evt.RECORDING_DONE:
             self.recorder.recording_done(e.fields)

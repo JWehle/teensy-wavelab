@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import serial
 from serial.tools import list_ports
 
-PROTOCOL_VERSION = 9
+PROTOCOL_VERSION = 10
 NAME_LENGTH = 40  # recording file and preset names, NUL-padded
 TEENSY_USB_VID = 0x16C0
 
@@ -85,6 +85,7 @@ class Cmd(IntEnum):
     TEST_SOUND = 0x17
     SET_MIDI_OPTIONS = 0x18
     MIDI_INJECT = 0x19
+    SET_MASTER = 0x1A
     RECORD_START = 0x20
     PLAY_FILE = 0x21
     DOWNLOAD_FILE = 0x22
@@ -183,6 +184,20 @@ FILTER_FIELDS = ("type", "cutoff_hz", "resonance", "key_track", "env_octaves", "
                  "attack_ms", "decay_ms", "sustain", "release_ms")
 FILTER_SIZE = struct.calcsize(FILTER_FORMAT)
 
+# Master volume, output safety, and effects (MasterWire in protocol.h).
+MASTER_FORMAT = "<fBBfBfffBffffBBfff"
+MASTER_FIELDS = ("volume", "dc_block", "limiter", "ceiling_db",
+                 "chorus_on", "chorus_rate_hz", "chorus_depth", "chorus_mix",
+                 "delay_on", "delay_ms", "delay_feedback", "delay_tone", "delay_mix",
+                 "delay_ping_pong", "reverb_on", "reverb_size", "reverb_damping", "reverb_mix")
+MASTER_SIZE = struct.calcsize(MASTER_FORMAT)
+MASTER_FLAGS = ("dc_block", "limiter", "chorus_on", "delay_on", "delay_ping_pong", "reverb_on")
+
+
+class RecordSource(IntEnum):
+    MICROPHONE = 0
+    SYNTH = 1  # the synth's output (resampling), starting at its first sound
+
 
 class Section(IntEnum):
     CARRIER = 0
@@ -218,13 +233,14 @@ COMMAND_FORMATS: Dict[Cmd, Tuple[str, Tuple[str, ...]]] = {
     Cmd.SET_MODULATION: ("<B" + SECTION_FORMAT[1:], ("section",) + SECTION_FIELDS),
     Cmd.SET_ENVELOPE: ("<ffff", ("attack_ms", "decay_ms", "sustain", "release_ms")),
     Cmd.SET_FILTER: (FILTER_FORMAT, FILTER_FIELDS),
+    Cmd.SET_MASTER: (MASTER_FORMAT, MASTER_FIELDS),
     Cmd.NOTE_ON: ("<BB", ("note", "velocity")),
     Cmd.NOTE_OFF: ("<B", ("note",)),
     Cmd.TEST_SOUND: ("<B", ("kind",)),
     Cmd.SET_MIDI_OPTIONS: ("<BB", ("bend_range", "midi_channel")),
     Cmd.MIDI_INJECT: ("<BBB", ("status", "data1", "data2")),
     Cmd.LOAD_SECTION_RECORDING: (f"<B{NAME_LENGTH}s", ("section", "name")),
-    Cmd.RECORD_START: ("<II", ("duration_ms", "local_time")),
+    Cmd.RECORD_START: ("<IIB", ("duration_ms", "local_time", "source")),
     Cmd.PLAY_FILE: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.DOWNLOAD_FILE: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.DELETE_RECORDING: (f"<{NAME_LENGTH}s", ("name",)),
@@ -240,12 +256,13 @@ EVENT_FORMATS: Dict[Evt, Tuple[str, Tuple[str, ...]]] = {
     Evt.PONG: ("<IIBIBB", ("protocol_version", "uptime_ms", "power_sensor_found",
                            "sample_rate", "sd_card_present", "voice_count")),
     Evt.ACK: ("<BB", ("command", "status")),
-    Evt.TELEMETRY: ("<IBffffHHBIIIffBBfhBBIH", (
+    Evt.TELEMETRY: ("<IBffffHHBIIIffBBfhBBIHfffHH", (
         "uptime_ms", "power_valid", "bus_volts", "current_ma", "audio_cpu",
         "audio_cpu_max", "audio_memory", "audio_memory_max", "audio_mode",
         "recorded_samples", "playback_position", "target_samples",
         "mic_peak", "mic_rms", "voices_sounding", "voices_held", "analog_peak",
-        "pitch_bend", "mod_wheel", "sustain", "loop_max_us", "loop_avg_us")),
+        "pitch_bend", "mod_wheel", "sustain", "loop_max_us", "loop_avg_us",
+        "bus_peak", "output_peak", "limiter_db", "late_updates", "update_max_us")),
     Evt.MIDI_MESSAGE: ("<BBB", ("status", "data1", "data2")),
     Evt.RECORDING_DONE: (f"<BIHfhhI{NAME_LENGTH}s", (
         "result", "samples", "peak", "rms", "minimum", "maximum", "dropped_blocks", "name")),
@@ -335,7 +352,8 @@ def decode_event(packet: bytes) -> Optional[Event]:
         options_at = counts_at + 12
         adsr_at = options_at + 2
         filter_at = adsr_at + 8
-        if len(body) != filter_at + FILTER_SIZE:
+        master_at = filter_at + FILTER_SIZE
+        if len(body) != master_at + MASTER_SIZE:
             return None
         attack_ms, release_ms = struct.unpack_from("<ff", body)
         sections = [dict(zip(SECTION_FIELDS, struct.unpack_from(SECTION_FORMAT, body,
@@ -349,10 +367,13 @@ def decode_event(packet: bytes) -> Optional[Event]:
         bend_range, midi_channel = struct.unpack_from("<BB", body, options_at)
         decay_ms, sustain = struct.unpack_from("<ff", body, adsr_at)
         filter_ = dict(zip(FILTER_FIELDS, struct.unpack_from(FILTER_FORMAT, body, filter_at)))
+        master = dict(zip(MASTER_FIELDS, struct.unpack_from(MASTER_FORMAT, body, master_at)))
+        for flag in MASTER_FLAGS:
+            master[flag] = bool(master[flag])
         return Event(kind, {"attack_ms": attack_ms, "decay_ms": decay_ms, "sustain": sustain,
                             "release_ms": release_ms, "sections": sections,
                             "bend_range": bend_range, "midi_channel": midi_channel,
-                            "filter": filter_})
+                            "filter": filter_, "master": master})
     if kind == Evt.RECORDING_CHUNK:
         (offset,) = struct.unpack_from("<I", body)
         return Event(kind, {"offset": offset}, body[4:])

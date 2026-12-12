@@ -5,6 +5,7 @@
 
 #include <Arduino.h>
 
+#include "master_bus.h"
 #include "protocol.h"
 
 // Peak output of the PCM5102A at digital full scale: 2.1 Vrms * sqrt(2).
@@ -83,6 +84,7 @@ struct SynthSettings {
   uint8_t bendRangeSemitones;  // pitch bend wheel span each way, 0..24
   uint8_t midiChannel;         // 0 = all channels (omni), 1..16
   FilterSettings filter;
+  MasterSettings master;  // volume, output safety, effects
 };
 
 // Live MIDI controller state.
@@ -114,13 +116,17 @@ bool synthSetSection(Section section, const ModSection &value);
 protocol::Status synthLoadRecording(Section section, const char *name);
 bool synthSetEnvelope(float attackMs, float decayMs, float sustain, float releaseMs);
 bool synthSetFilter(const FilterSettings &filter);
+bool synthSetMaster(const MasterSettings &master);
 const SynthSettings &synthSettings();
 // The settings as sent in a Settings event (and stored in preset files).
 void synthSettingsToWire(protocol::SettingsBody &body);
 // The power-up defaults, for fields an older preset file lacks.
 void synthDefaultsToWire(protocol::SettingsBody &body);
 FilterSettings synthFilterFromWire(const protocol::FilterWire &wire);
+MasterSettings synthMasterFromWire(const protocol::MasterWire &wire);
 ModSection synthSectionFromWire(const protocol::ModSectionWire &wire);
 // Counts every settings change, so changes can be noticed and autosaved.
 uint32_t synthChangeCount();
 void synthVoiceMasks(uint8_t &sounding, uint8_t &held);
+// millis() at the last note-on.
+uint32_t synthLastNoteAt();

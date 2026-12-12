@@ -107,6 +107,14 @@ void sendTelemetry() {
   body.loopAvgUs = loopPasses ? min((now - loopWindowStartedAt) / loopPasses, 65535UL) : 0;
   loopPasses = 0;
   loopWindowStartedAt = now;
+  const AudioMasterBus::Meter meter = masterBus.takeMeter();
+  body.busPeak = meter.busPeak;
+  body.outputPeak = meter.outputPeak;
+  body.limiterDb = meter.reductionDb;
+  uint16_t lateUpdates, updateMaxUs;  // packed fields can't bind to references
+  latencyProbe.takeDeadlineStats(lateUpdates, updateMaxUs);
+  body.lateUpdates = lateUpdates;
+  body.updateMaxUs = updateMaxUs;
   protocol::sendBody(protocol::Event::Telemetry, body);
   micPeak = 0.0f;
   analogInputPeak = 0.0f;
@@ -178,6 +186,15 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
           synthLoadRecording(static_cast<Section>(request.section), request.name);
       sendSettings();  // also on failure: the column's recording is gone
       return status;
+    }
+
+    case Command::SetMaster: {
+      protocol::MasterWire request;
+      if (!readBody(body, length, request) || !synthSetMaster(synthMasterFromWire(request))) {
+        return Status::BadRequest;
+      }
+      sendSettings();
+      return Status::Ok;
     }
 
     case Command::SetFilter: {
@@ -257,8 +274,12 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       if (!readBody(body, length, request)) {
         return Status::BadRequest;
       }
+      if (request.source > 1) {
+        return Status::BadRequest;
+      }
       return testSoundActive() ? Status::Busy
-                               : recorderStartRecording(request.durationMs, request.localTime);
+                               : recorderStartRecording(request.durationMs, request.localTime,
+                                                        request.source == 1);
     }
 
     case Command::PlayFile: {
@@ -313,6 +334,7 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       recorderStop();
       stopTestSound();
       synthAllNotesOff();
+      masterBus.clearEffects();  // cut delay and reverb tails too
       return Status::Ok;
 
     case Command::DacTest:

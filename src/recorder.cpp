@@ -42,6 +42,18 @@ AudioRingBuffer ring(ringStorage, RING_SAMPLES);
 int16_t ioBuffer[IO_SAMPLES * 2] __attribute__((aligned(4)));
 
 bool cardReady = false;
+// Counting used space reads the card's whole allocation table (over 10 ms),
+// so it's counted once when the card is mounted and then kept up to date as
+// files are written and deleted (to within a cluster per file).
+uint64_t usedBytes = 0;
+
+// A recording list in progress: one entry per loop pass, so a long list
+// never holds up MIDI handling.
+struct Listing {
+  bool active = false;
+  FsFile folder;
+  uint32_t count = 0;
+} listing;
 RecorderMode mode = RecorderMode::Idle;
 
 struct WavInfo {
@@ -64,6 +76,7 @@ struct Recording {
   int16_t maximum;
   double sumSquares;
   bool failed;
+  bool fromSynth;  // resampling: no microphone timeout
 } recording;
 
 struct Playback {
@@ -139,6 +152,9 @@ bool ensureCard() {
     cardReady = SD.begin(BUILTIN_SDCARD);
     if (cardReady && !SD.exists(FOLDER)) {
       SD.mkdir(FOLDER);
+    }
+    if (cardReady) {
+      usedBytes = SD.usedSize();  // at power-up or when a card is inserted
     }
   }
   return cardReady;
@@ -305,6 +321,7 @@ void finishRecording(RecordingResult result) {
   } else {
     writeHeader(r.file, r.written * 2, recordedPeak());
     r.file.truncate(HEADER_BYTES + static_cast<uint64_t>(r.written) * 2);
+    usedBytes += r.file.fileSize();
     r.file.close();
   }
   mode = RecorderMode::Idle;
@@ -328,7 +345,8 @@ void serviceRecording() {
     finishRecording(RecordingResult::CardError);
   } else if (!sdCapture.isActive()) {
     finishRecording(RecordingResult::LengthReached);
-  } else if (sdCapture.captured() == 0 && millis() - r.startedAt > MIC_TIMEOUT_MS) {
+  } else if (!r.fromSynth && sdCapture.captured() == 0 &&
+             millis() - r.startedAt > MIC_TIMEOUT_MS) {
     finishRecording(RecordingResult::NoMicData);  // check microphone wiring
   } else if (millis() - r.headerUpdatedAt >= HEADER_UPDATE_MS) {
     // Record the length so far, so the file plays even if power is lost.
@@ -407,7 +425,7 @@ bool endsWithWav(const char *name) {
 
 // ----- public -----
 
-Status recorderStartRecording(uint32_t durationMs, uint32_t localTime) {
+Status recorderStartRecording(uint32_t durationMs, uint32_t localTime, bool fromSynth) {
   if (mode != RecorderMode::Idle || download.active) {
     return Status::Busy;
   }
@@ -430,8 +448,9 @@ Status recorderStartRecording(uint32_t durationMs, uint32_t localTime) {
     if (attempt > 1) {
       snprintf(suffix, sizeof(suffix), "_%d", attempt);
     }
-    snprintf(r.name, sizeof(r.name), "rec_%04d-%02u-%02u_%02u-%02u-%02u%s.wav", c.year, c.month,
-             c.day, c.hour, c.minute, c.second, suffix);
+    snprintf(r.name, sizeof(r.name), "%s_%04d-%02u-%02u_%02u-%02u-%02u%s.wav",
+             fromSynth ? "syn" : "rec", c.year, c.month, c.day, c.hour, c.minute, c.second,
+             suffix);
     makePath(r.name, path);
     if (!SD.exists(path)) {
       break;
@@ -453,7 +472,14 @@ Status recorderStartRecording(uint32_t durationMs, uint32_t localTime) {
   r.startedAt = r.headerUpdatedAt = millis();
   // Capture first: the ring holds the audio while the card reserves space.
   ring.reset();
-  sdCapture.start(&ring, r.target);
+  r.fromSynth = fromSynth;
+  captureInput.disconnect();
+  if (fromSynth) {
+    captureInput.connect(masterBus, 2, sdCapture, 0);  // mono, after the limiter
+  } else {
+    captureInput.connect(microphoneInput, 0, sdCapture, 0);
+  }
+  sdCapture.start(&ring, r.target, fromSynth);
 
   // Reserving contiguous space (~0.6 s for 10 minutes) keeps later writes
   // short and even. Longer recordings grow the file as they go.
@@ -602,14 +628,38 @@ Status recorderLoadSamples(const char *rawName, int16_t *destination, uint32_t c
 }
 
 Status recorderList() {
-  protocol::RecordingListEndBody end = {};
+  if (listing.active) {
+    listing.folder.close();  // start over
+    listing.active = false;
+  }
   if (!ensureCard()) {
+    protocol::RecordingListEndBody end = {};
     protocol::sendBody(protocol::Event::RecordingListEnd, end);
     return Status::Ok;  // the empty, card-less list is the answer
   }
-  FsFile folder = SD.sdfs.open(FOLDER, O_RDONLY);
+  listing.folder = SD.sdfs.open(FOLDER, O_RDONLY);
+  listing.count = 0;
+  listing.active = true;  // recorderService() sends the entries
+  return Status::Ok;
+}
+
+namespace {
+
+// Sends the next recording entry, or the end of the list.
+void serviceListing() {
   FsFile entry;
-  while (folder && entry.openNext(&folder, O_RDONLY)) {
+  if (!listing.folder || !entry.openNext(&listing.folder, O_RDONLY)) {
+    listing.folder.close();
+    listing.active = false;
+    protocol::RecordingListEndBody end = {};
+    end.count = listing.count;
+    end.cardPresent = 1;
+    end.totalBytes = SD.totalSize();
+    end.freeBytes = end.totalBytes > usedBytes ? end.totalBytes - usedBytes : 0;
+    protocol::sendBody(protocol::Event::RecordingListEnd, end);
+    return;
+  }
+  {
     protocol::RecordingEntryBody body = {};
     entry.getName(body.name, sizeof(body.name));
     if (!entry.isDir() && body.name[0] != '.' && endsWithWav(body.name)) {
@@ -627,18 +677,13 @@ Status recorderList() {
       }
       body.bytes = static_cast<uint32_t>(min(entry.fileSize(), static_cast<uint64_t>(UINT32_MAX)));
       protocol::sendBody(protocol::Event::RecordingEntry, body);
-      ++end.count;
+      ++listing.count;
     }
     entry.close();
   }
-  end.cardPresent = 1;
-  end.totalBytes = SD.totalSize();
-  // Counting free space reads the whole allocation table; skip it while
-  // recording so the card keeps up.
-  end.freeBytes = mode == RecorderMode::Recording ? 0 : end.totalBytes - SD.usedSize();
-  protocol::sendBody(protocol::Event::RecordingListEnd, end);
-  return Status::Ok;
 }
+
+}  // namespace
 
 Status recorderDelete(const char *rawName) {
   char name[protocol::NAME_LENGTH];
@@ -653,7 +698,14 @@ Status recorderDelete(const char *rawName) {
   }
   char path[PATH_LENGTH];
   makePath(name, path);
-  return SD.remove(path) ? Status::Ok : Status::NotFound;
+  FsFile file = SD.sdfs.open(path, O_RDONLY);
+  const uint64_t bytes = file ? file.fileSize() : 0;
+  file.close();
+  if (!SD.remove(path)) {
+    return Status::NotFound;
+  }
+  usedBytes = usedBytes > bytes ? usedBytes - bytes : 0;
+  return Status::Ok;
 }
 
 void recorderStop() {
@@ -677,6 +729,9 @@ void recorderService() {
   }
   if (download.active) {
     serviceDownload();
+  }
+  if (listing.active) {
+    serviceListing();
   }
 }
 
