@@ -22,6 +22,7 @@ protocol.
 | `src/synth.*` | 8-voice synth: voice allocation, carrier/FM/AM modulation, velocity, pitch bend, mod wheel, sustain, filter, envelopes |
 | `src/master_bus.*` | Master bus: float mix of the voices, volume, DC blocker, chorus, delay, reverb, limiter |
 | `src/recorder.*` | Microphone recording to the SD card, playback, listing, download |
+| `src/sequencer.*` | Arpeggiator and 16-step sequencer; every keyboard note passes through it |
 | `src/midi_input.*` | DIN MIDI parser on Serial1: notes, pitch bend, controllers, channel filter |
 | `src/power.*` | INA226 driver |
 | `src/presets.*` | Named presets and the automatic settings save on the SD card |
@@ -31,6 +32,7 @@ protocol.
 | `host/modulation.py` | The GUI's Carrier/FM/AM table and output preview |
 | `host/envelope_filter.py` | The GUI's envelope and filter controls and their preview curves |
 | `host/effects.py` | The GUI's Effects tab |
+| `host/sequencer_panel.py` | The GUI's Sequencer tab |
 | `host/hardware_test.py` | Hardware regression test: run it after any change |
 | `upload_retry.py` | PlatformIO hook that retries a failed first upload |
 | `PROTOCOL.md` | Packet reference |
@@ -87,7 +89,13 @@ Not counted: the keyboard's own key scanning (often 1–3 ms) and the attack
 time. `host/hardware_test.py` fails if the firmware part ever exceeds 3 ms,
 so a new feature can't quietly add delay.
 
-Each audio update has only about 0.25 ms to hand its block to the DAC. One
+Each audio update has 0.34 ms to hand its block to the DAC. The update
+runs when the microphone input's DMA wraps, and where that falls against the
+DAC's buffer used to depend on startup timing: an unrelated code change once
+moved it by one sample frame and cut the time to 0.25 ms. At power-up the
+firmware now moves the input DMA so that updates always start 17 frames into
+the DAC's 32-frame half-buffer. Updates that start later would save a few
+tens of microseconds, but they would risk missing the deadline. One
 that runs late makes the output play 0.7 ms later until the sound stops, so
 the Latency tab shows the longest recent update time and counts late ones.
 Everything except the ladder filter fits, even all 8 voices with FM, AM, the
@@ -105,8 +113,9 @@ python host/hardware_test.py
 
 It checks the protocol, input validation, voice allocation, pitch bend, mod
 wheel, sustain, and channel filter (by injecting MIDI), audio CPU and main
-loop timing, the live inputs, SD recording, playback, listing, download, and
-deletion, the Recording type, presets, and the DAC. It records two short
+loop timing, the arpeggiator and sequencer (order, latch, pedal hold, first-note
+latency, and step timing measured from recordings of the synth), the live inputs, SD recording, playback, listing, download, and
+deletion, the Recording type, presets, and the DAC. It records a few short
 clips and deletes them afterwards, and saves your synth settings first and
 restores them at the end. Use `--skip-sd` to leave the card alone. Don't play
 the MIDI keyboard while it runs.
@@ -243,6 +252,18 @@ the MIDI timing probe (Diagnostics tab) to check.
   reverb; meters before and after the limiter. None of the effects delays the
   note itself: delay and reverb only add sound after it. *Stop all sound*
   also cuts their tails.
+- **Arpeggiator** (Sequencer tab): held keys play one at a time, up, down,
+  up-down, random, or in the order played, over 1–4 octaves, at a note
+  length from 1/4 to 1/32 (with triplets). The first note sounds the moment
+  you press a key, as fast as without the arpeggiator; only the following
+  notes wait for the tempo. *Latch* keeps it going after you let go, until
+  the next chord; the sustain pedal holds it too.
+- **Step sequencer** (Sequencer tab): up to 16 steps, each on or off with
+  its own note and velocity, at a tempo of 30–300 BPM with swing. *Keys
+  transpose* lets the keyboard shift the running pattern (C4 = as written).
+  Both run on the board's clock, so USB and the PC add no jitter: measured
+  steps land within one audio block (1.45 ms) of the beat, with no drift.
+  *Stop all sound* and All notes off also stop them.
 - **Resampling**: on the Recorder tab, choose *Synth output* and record what
   you play, after the effects and limiter. Recording starts at the first
   sound, with no silence before it, so a 1 s recording of one note loads
@@ -251,7 +272,7 @@ the MIDI timing probe (Diagnostics tab) to check.
 - **Presets**: type a name in the Synth tab's Preset box and press Save; pick
   one from the list to load it. They are files in `/presets` on the SD card
   (`.tsp`), and include the modulation table, envelope, filter, effects, bend range,
-  MIDI channel, and the names of the recordings the columns use. Loading a
+  MIDI channel, tempo, arpeggiator, sequencer pattern, and the names of the recordings the columns use. Loading a
   preset reloads those recordings; if one has been deleted, its column plays a
   sine instead. Older presets still load; settings they predate (decay and
   sustain, the filter, the effects) take their defaults.
@@ -289,6 +310,7 @@ connects automatically when it finds one Teensy.
 | --- | --- |
 | Synth | Presets (save, load, delete on the SD card); Carrier/FM/AM modulation table with a live output preview; volume envelope, filter, and filter envelope controls with a plot of both envelopes and the filter's response for the last key played; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; on-screen pitch bend and mod wheels and a sustain pedal button (or hold the space bar), which also follow the MIDI keyboard's; bend range and MIDI channel; a live MIDI monitor |
 | Effects | Synth volume, limiter and ceiling, DC blocker, chorus, delay, and reverb, with meters before and after the limiter and a *Stop all sound* button |
+| Sequencer | Tempo (with tap tempo) and swing; the arpeggiator; the 16-step sequencer with play/stop, length, rate, gate, and key transpose, and a grid of steps (on/off, note, velocity) that lights the step playing |
 | Recorder | Record the microphone or the synth's own output (resampling) to the SD card for a set length or until Stop; list of recordings on the card (play on the board, download and plot, save WAV to the PC, delete); mic peak/RMS meters; waveform and spectrum plots |
 | Latency | Live key-to-ears delay estimate, plus the audio update deadline (worst recent update time, late updates), with a stage-by-stage breakdown (the firmware part measured on every note), a per-note history plot, and a speaker-distance setting; the total also shows in the status bar on every tab |
 | Power | Live INA226 bus voltage, current, and power; 30 s history plots; CSV export |

@@ -5,8 +5,8 @@ prints PASS/FAIL for each check plus audio CPU and loop timing figures:
 
     python host/hardware_test.py [--port COM6] [--skip-sd]
 
-It records two short clips from the microphone to the SD card and deletes
-them afterwards. Your synth settings are saved to a temporary preset first
+It records short clips from the microphone and the synth to the SD card and
+deletes them afterwards (the sequencer timing is measured from recordings). Your synth settings are saved to a temporary preset first
 and restored at the end (the board autosaves its settings, so the test
 mustn't leave its own behind). Don't play the MIDI keyboard while it runs: the voice checks
 count sounding voices.
@@ -20,7 +20,7 @@ import math
 import queue
 import sys
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import teensy_protocol as tp
 from teensy_protocol import Cmd, Evt, Status
@@ -111,6 +111,59 @@ class Tester:
         result["late_updates"] = sum(x["late_updates"] for x in samples)
         return result
 
+    ARP_DEFAULTS = dict(enabled=0, mode=tp.ArpMode.UP, octaves=1, division=3, gate=0.5, latch=0)
+
+    def arp(self, **overrides) -> List[tp.Event]:
+        values = dict(self.ARP_DEFAULTS)
+        values.update(overrides)
+        return self.command(Cmd.SET_ARP, **values)
+
+    def pattern(self, notes: List[int], **overrides) -> List[tp.Event]:
+        """A sequencer pattern of the given notes, every step on."""
+        values = dict(length=len(notes), division=3, gate=0.5, key_transpose=0,
+                      steps=[{"on": 1, "note": n, "velocity": 100} for n in notes]
+                      + [{"on": 0, "note": 60, "velocity": 100}] * (16 - len(notes)))
+        values.update(overrides)
+        return self.command(Cmd.SET_SEQUENCER, **values)
+
+    def resample(self, ms: int, start: Callable[[], None]) -> Optional[List[int]]:
+        """Records the synth while start() plays something; returns the samples."""
+        self.link.send(Cmd.RECORD_START, duration_ms=ms,
+                       local_time=calendar.timegm(time.localtime()), source=tp.RecordSource.SYNTH)
+        self.collect(0.05)
+        start()
+        events = self.collect(ms / 1000 + 4, lambda e: e.type == Evt.RECORDING_DONE)
+        done = next((e for e in events if e.type == Evt.RECORDING_DONE), None)
+        if done is None or not done["name"]:
+            return None
+        self.link.send(Cmd.DOWNLOAD_FILE, name=done["name"])
+        events = self.collect(8, lambda e: e.type == Evt.RECORDING_END)
+        raw = b"".join(e.raw for e in events if e.type == Evt.RECORDING_CHUNK)
+        self.command(Cmd.DELETE_RECORDING, wait=2, name=done["name"])
+        return list(memoryview(raw).cast("h"))
+
+    @staticmethod
+    def notes_in(samples: List[int], rate: int = 44100) -> List[Tuple[float, int]]:
+        """(onset ms, MIDI note) of each separate square-wave note in a recording."""
+        loud = [abs(s) > 500 for s in samples]
+        result = []
+        i, n = 0, len(samples)
+        while i < n:
+            if not loud[i]:
+                i += 1
+                continue
+            j, quiet = i, 0
+            while j < n and quiet < 200:  # 4.5 ms of silence ends a note
+                quiet = 0 if loud[j] else quiet + 1
+                j += 1
+            body = samples[i + 300:j - quiet - 100]
+            crossings = [k for k in range(1, len(body)) if (body[k] < 0) != (body[k - 1] < 0)]
+            if len(crossings) >= 3:
+                hz = (len(crossings) - 1) / 2 / ((crossings[-1] - crossings[0]) / rate)
+                result.append((i / rate * 1000, round(69 + 12 * math.log2(hz / 440))))
+            i = j
+        return result
+
     def note_latencies(self, notes: int = 60) -> List[float]:
         """Plays quick notes; returns the firmware's note-on-to-DAC times in ms."""
         latencies = []
@@ -134,6 +187,9 @@ class Tester:
         self.filter(type=tp.FilterType.OFF)
         self.master()
         self.command(Cmd.SET_MIDI_OPTIONS, bend_range=2, midi_channel=0)
+        self.command(Cmd.SEQUENCER_RUN, run=0)
+        self.command(Cmd.SET_TEMPO, bpm=120.0, swing=0.0)
+        self.arp()
 
     def quiet(self) -> None:
         self.link.send(Cmd.STOP_AUDIO)
@@ -152,6 +208,9 @@ class Tester:
                        f"board {pong['protocol_version']}, host {tp.PROTOCOL_VERSION}")
             self.check("8 voices at 44.1 kHz",
                        pong["voice_count"] == 8 and pong["sample_rate"] == 44100)
+        frame = self.telemetry().get("update_start_frame")
+        self.check("audio updates start at frame 17 of the DAC's half-buffer (340 µs budget)",
+                   frame == 17, f"frame {frame}")
         events = self.command(Cmd.GET_SETTINGS)
         self.check("settings decode", any(e.type == Evt.SETTINGS for e in events))
         self.link.serial.write(tp.cobs_encode(bytes([0x7E])) + b"\0")
@@ -532,6 +591,185 @@ class Tester:
         self.section(2, enabled=0, frequency=6.0, level=0.3)
         self.inject(0xB0, 121, 0)
 
+    def sequencer(self) -> None:
+        print("Arpeggiator and sequencer")
+        self.quiet()
+        bad = [
+            ("tempo 20 BPM", Cmd.SET_TEMPO, dict(bpm=20.0, swing=0.0)),
+            ("tempo 301 BPM", Cmd.SET_TEMPO, dict(bpm=301.0, swing=0.0)),
+            ("swing 0.6", Cmd.SET_TEMPO, dict(bpm=120.0, swing=0.6)),
+            ("arp mode 5", Cmd.SET_ARP, dict(self.ARP_DEFAULTS, mode=5)),
+            ("arp 5 octaves", Cmd.SET_ARP, dict(self.ARP_DEFAULTS, octaves=5)),
+            ("arp 0 octaves", Cmd.SET_ARP, dict(self.ARP_DEFAULTS, octaves=0)),
+            ("division 6", Cmd.SET_ARP, dict(self.ARP_DEFAULTS, division=6)),
+            ("gate 0.01", Cmd.SET_ARP, dict(self.ARP_DEFAULTS, gate=0.01)),
+            ("run 2", Cmd.SEQUENCER_RUN, dict(run=2)),
+        ]
+        rejected = [label for label, command, values in bad
+                    if self.status(self.command(command, **values), command) == Status.BAD_REQUEST]
+        for label, notes, overrides in (("length 0", [], {}), ("17 steps", [60] * 16, dict(length=17)),
+                                        ("note 128", [128], {}),
+                                        ("velocity 0", [60], {})):
+            values = dict(overrides)
+            if label == "velocity 0":
+                values["steps"] = [{"on": 1, "note": 60, "velocity": 0}] * 16
+            if self.status(self.pattern(notes, **values), Cmd.SET_SEQUENCER) == Status.BAD_REQUEST:
+                rejected.append(label)
+        self.check("out-of-range tempo, arp and pattern values rejected",
+                   len(rejected) == len(bad) + 4,
+                   "accepted: " + ", ".join(label for label, _, _ in bad if label not in rejected))
+        events = self.command(Cmd.SET_TEMPO, bpm=133.0, swing=0.25)
+        settings = next((e for e in events if e.type == Evt.SETTINGS), None)
+        self.check("tempo in settings", settings is not None
+                   and settings["tempo"]["bpm"] == 133.0 and settings["tempo"]["swing"] == 0.25)
+        self.command(Cmd.SET_TEMPO, bpm=120.0, swing=0.0)
+
+        def watch(seconds: float) -> List[Dict]:
+            self.link.send(Cmd.SET_TELEMETRY, period_ms=20)
+            return [e.fields for e in self.collect(seconds) if e.type == Evt.TELEMETRY]
+
+        self.pattern([48, 55, 60, 63, 67, 70, 72, 75])
+        self.command(Cmd.SEQUENCER_RUN, run=1)
+        samples = watch(1.3)
+        steps = [s["sequencer_step"] for s in samples]
+        self.check("sequencer steps through the pattern",
+                   set(steps) <= set(range(8)) and len(set(steps)) == 8, str(sorted(set(steps))))
+        self.command(Cmd.SEQUENCER_RUN, run=0)
+        samples = watch(0.2)
+        self.check("stop: no step, no held notes",
+                   samples and samples[-1]["sequencer_step"] == 0xFF
+                   and samples[-1]["voices_held"] == 0)
+        self.command(Cmd.SEQUENCER_RUN, run=1)
+        self.collect(0.2)
+        self.link.send(Cmd.ALL_NOTES_OFF)
+        samples = watch(0.2)
+        self.check("all notes off stops the sequencer",
+                   samples and samples[-1]["sequencer_step"] == 0xFF
+                   and samples[-1]["voices_held"] == 0)
+
+        direct = self.note_latencies(40)
+        self.arp(enabled=1, octaves=2)
+        arped = self.note_latencies(40)
+        self.collect(0.3)
+        ok = len(direct) > 30 and len(arped) > 30
+        self.check("arpeggio's first note is as fast as a key",
+                   ok and arped[len(arped) // 2] <= direct[len(direct) // 2] + 0.3,
+                   f"median {arped[len(arped) // 2]:.2f} ms vs {direct[len(direct) // 2]:.2f} ms"
+                   if ok else f"{len(arped)} latencies")
+        samples = watch(0.3)
+        self.check("arpeggio stops when the keys are released",
+                   samples and samples[-1]["arp_note"] == 0xFF and samples[-1]["voices_held"] == 0)
+
+        def arp_notes(seconds: float) -> set:
+            return {s["arp_note"] for s in watch(seconds)} - {0xFF}
+
+        for n in (60, 64):
+            self.link.send(Cmd.NOTE_ON, note=n, velocity=100)
+        self.collect(0.1)
+        self.inject(0xB0, 64, 127)
+        for n in (60, 64):
+            self.link.send(Cmd.NOTE_OFF, note=n)
+        held = arp_notes(0.6)
+        self.inject(0xB0, 64, 0)
+        self.collect(0.2)
+        after = arp_notes(0.4)
+        self.check("sustain pedal holds the arpeggio",
+                   held == {60, 64, 72, 76} and not after, f"{sorted(held)}, then {sorted(after)}")
+        self.arp(enabled=1, latch=1)
+        for n in (60, 64):
+            self.link.send(Cmd.NOTE_ON, note=n, velocity=100)
+        self.collect(0.05)
+        for n in (60, 64):
+            self.link.send(Cmd.NOTE_OFF, note=n)
+        latched = arp_notes(0.6)
+        self.link.send(Cmd.NOTE_ON, note=67, velocity=100)
+        self.link.send(Cmd.NOTE_OFF, note=67)
+        self.collect(0.2)
+        replaced = arp_notes(0.6)
+        self.check("latch keeps playing; a new chord replaces it",
+                   latched == {60, 64} and replaced == {67}, f"{sorted(latched)}, then {sorted(replaced)}")
+        self.command(Cmd.SEQUENCER_RUN, run=1)
+        result = self.peaks(2.0)
+        self.check("sequencer + latched arpeggio: no late audio updates",
+                   result["late_updates"] == 0,
+                   f"{result['late_updates']} late, worst {result['update_max_us']:.0f} µs")
+        self.link.send(Cmd.STOP_AUDIO)
+        samples = watch(0.3)
+        self.check("Stop ends the sequencer and the latched arpeggio",
+                   samples and samples[-1]["sequencer_step"] == 0xFF
+                   and samples[-1]["arp_note"] == 0xFF and samples[-1]["voices_held"] == 0)
+        self.default_patch()
+
+    def sequencer_timing(self) -> None:
+        print("Sequencer timing (from recordings of the synth)")
+        self.quiet()
+        try:
+            self.pattern(list(range(60, 76)))
+            samples = self.resample(2100, lambda: self.link.send(Cmd.SEQUENCER_RUN, run=1))
+            self.command(Cmd.SEQUENCER_RUN, run=0)
+            played = self.notes_in(samples or [])
+            gaps = [b[0] - a[0] for a, b in zip(played, played[1:])]
+            self.check("16 steps play in order",
+                       [n for _, n in played[:16]] == list(range(60, 76)),
+                       str([n for _, n in played]))
+            if gaps:
+                mean = sum(gaps) / len(gaps)
+                worst = max(abs(g - 125.0) for g in gaps)
+                # Notes start on audio blocks: up to 1.45 ms early or late.
+                self.check("120 BPM sixteenths: 125 ms apart, within one audio block",
+                           abs(mean - 125.0) < 0.1 and worst < 1.6,
+                           f"mean {mean:.3f} ms, worst {worst:.2f} ms off")
+            self.command(Cmd.SET_TEMPO, bpm=120.0, swing=0.3)
+            self.pattern(list(range(60, 76)), gate=0.2)  # short notes: the short steps stay apart
+            samples = self.resample(1100, lambda: self.link.send(Cmd.SEQUENCER_RUN, run=1))
+            self.command(Cmd.SEQUENCER_RUN, run=0)
+            self.command(Cmd.SET_TEMPO, bpm=120.0, swing=0.0)
+            played = self.notes_in(samples or [])
+            gaps = [b[0] - a[0] for a, b in zip(played, played[1:])]
+            expected = [162.5 if i % 2 == 0 else 87.5 for i in range(len(gaps))]
+            self.check("swing 0.3: long-short pairs",
+                       len(gaps) >= 6 and all(abs(g - e) < 1.6 for g, e in zip(gaps, expected)),
+                       str([round(g, 1) for g in gaps]))
+
+            self.command(Cmd.SET_TEMPO, bpm=150.0, swing=0.0)
+            self.arp(enabled=1, octaves=2)
+
+            def chord() -> None:
+                for n in (64, 60, 67):
+                    self.link.send(Cmd.NOTE_ON, note=n, velocity=100)
+
+            samples = self.resample(1300, chord)
+            for n in (64, 60, 67):
+                self.link.send(Cmd.NOTE_OFF, note=n)
+            played = self.notes_in(samples or [])
+            gaps = [b[0] - a[0] for a, b in zip(played, played[1:])]
+            # The first key sounds at once; the rest join from the next step.
+            self.check("arpeggio up, 2 octaves, from the first key",
+                       [n for _, n in played[:7]] == [64, 67, 72, 76, 79, 60, 64],
+                       str([n for _, n in played]))
+            self.check("arpeggio at 150 BPM sixteenths: 100 ms apart",
+                       bool(gaps) and max(abs(g - 100.0) for g in gaps) < 1.6,
+                       f"{min(gaps, default=0):.2f}..{max(gaps, default=0):.2f} ms")
+            self.arp()
+            self.command(Cmd.SET_TEMPO, bpm=120.0, swing=0.0)
+
+            self.pattern([60, 60, 60, 60], key_transpose=1)
+
+            def transpose() -> None:
+                self.link.send(Cmd.SEQUENCER_RUN, run=1)
+                time.sleep(0.6)
+                self.link.send(Cmd.NOTE_ON, note=67, velocity=100)
+                self.link.send(Cmd.NOTE_OFF, note=67)
+
+            samples = self.resample(1300, transpose)
+            self.command(Cmd.SEQUENCER_RUN, run=0)
+            played = [n for _, n in self.notes_in(samples or [])]
+            self.check("keys transpose the running pattern",
+                       len(played) >= 8 and played[:3] == [60] * 3 and played[-3:] == [67] * 3,
+                       str(played))
+        finally:
+            self.default_patch()
+
     def record(self, ms: int) -> Optional[Dict]:
         local = calendar.timegm(time.localtime())
         self.link.send(Cmd.RECORD_START, duration_ms=ms, local_time=local, source=0)
@@ -563,13 +801,13 @@ class Tester:
 
             self.link.send(Cmd.RECORD_START, duration_ms=0,
                            local_time=calendar.timegm(time.localtime()) + 2, source=0)
-            time.sleep(1.0)
+            time.sleep(0.8)  # under the Recording type's 1 s limit, which it is loaded into below
             self.link.send(Cmd.STOP_AUDIO)
             events = self.collect(3, lambda e: e.type == Evt.RECORDING_DONE)
             stopped = next((e for e in events if e.type == Evt.RECORDING_DONE), None)
             if self.check("open-ended recording stops", stopped is not None):
                 made.append(stopped["name"])
-                self.check("stopped near 1 s", 30000 < stopped["samples"] < 70000,
+                self.check("stopped near 0.8 s", 25000 < stopped["samples"] < 44100,
                            f"{stopped['samples'] / 44100:.2f} s")
 
             self.link.send(Cmd.LIST_RECORDINGS)
@@ -673,6 +911,9 @@ class Tester:
         self.master(volume=0.6, reverb_on=1, delay_ms=222.0)
         self.section(1, level=0.07, frequency=7.0)
         self.command(Cmd.SET_MIDI_OPTIONS, bend_range=5, midi_channel=9)
+        self.command(Cmd.SET_TEMPO, bpm=133.0, swing=0.25)
+        self.arp(mode=tp.ArpMode.DOWN, octaves=3, latch=1)
+        self.pattern([40, 41, 42], gate=0.75)
         events = self.command(Cmd.SAVE_PRESET, wait=2, name=name)
         self.check("save preset", self.status(events, Cmd.SAVE_PRESET) == Status.OK)
         self.default_patch()
@@ -689,7 +930,11 @@ class Tester:
             and settings["filter"]["type"] == tp.FilterType.LADDER
             and settings["filter"]["cutoff_hz"] == 777.0
             and abs(settings["master"]["volume"] - 0.6) < 1e-6
-            and settings["master"]["reverb_on"] and settings["master"]["delay_ms"] == 222.0)
+            and settings["master"]["reverb_on"] and settings["master"]["delay_ms"] == 222.0
+            and settings["tempo"]["bpm"] == 133.0 and settings["arp"]["octaves"] == 3
+            and settings["arp"]["mode"] == tp.ArpMode.DOWN and settings["arp"]["latch"] == 1
+            and settings["sequencer"]["length"] == 3 and settings["sequencer"]["gate"] == 0.75
+            and settings["sequencer"]["steps"][2]["note"] == 42)
         self.check("preset restores every value", restored)
         self.link.send(Cmd.LIST_PRESETS)
         events = self.collect(3, lambda e: e.type == Evt.PRESET_LIST_END)
@@ -743,9 +988,11 @@ def main() -> int:
         tester.performance()
         tester.filters()
         tester.master_bus()
+        tester.sequencer()
         tester.live_inputs()
         if not args.skip_sd:
             tester.sd_card()
+            tester.sequencer_timing()
             tester.presets()
         tester.dac()
     finally:

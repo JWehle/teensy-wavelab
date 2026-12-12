@@ -3,6 +3,7 @@
 #include <SD.h>
 
 #include "recorder.h"
+#include "sequencer.h"
 #include "synth.h"
 
 namespace {
@@ -32,9 +33,13 @@ struct __attribute__((packed)) PresetFile {
   uint32_t checksum;
 };
 
-uint32_t savedCount = 0;  // synthChangeCount() when last autosaved
+uint32_t savedCount = 0;  // changeCount() when last autosaved
 uint32_t seenCount = 0;
 uint32_t changedAt = 0;
+
+uint32_t changeCount() {
+  return synthChangeCount() + sequencerChangeCount();
+}
 
 // FNV-1a.
 uint32_t checksumOf(const void *data, size_t length) {
@@ -111,6 +116,9 @@ Status applyPreset(const protocol::SettingsBody &body) {
   ok = synthSetFilter(synthFilterFromWire(body.filter)) && ok;
   ok = synthSetMaster(synthMasterFromWire(body.master)) && ok;
   ok = synthSetMidiOptions(body.bendRangeSemitones, body.midiChannel) && ok;
+  ok = sequencerSetTempo(tempoFromWire(body.tempo)) && ok;
+  ok = sequencerSetArp(arpFromWire(body.arp)) && ok;
+  ok = sequencerSetPattern(patternFromWire(body.sequencer)) && ok;
   for (uint8_t s = 0; s < SECTION_COUNT; ++s) {
     const auto section = static_cast<Section>(s);
     char recording[protocol::NAME_LENGTH];
@@ -170,11 +178,11 @@ Status readPreset(const char *name) {
 
 void presetsSetup() {
   readPreset(AUTOSAVE_NAME);  // nothing to do if there's no card or no file
-  savedCount = seenCount = synthChangeCount();
+  savedCount = seenCount = changeCount();
 }
 
 void presetsService() {
-  const uint32_t count = synthChangeCount();
+  const uint32_t count = changeCount();
   if (count == savedCount) {
     return;
   }

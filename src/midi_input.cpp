@@ -1,6 +1,7 @@
 #include "midi_input.h"
 
 #include "protocol.h"
+#include "sequencer.h"
 #include "synth.h"
 
 namespace {
@@ -26,13 +27,14 @@ void handleControlChange(uint8_t controller, uint8_t value) {
       synthModWheel(value);
       break;
     case 64:  // sustain (damper) pedal
-      synthSustain(value >= 64);
+      playSustain(value >= 64);
       break;
     case 120:  // all sound off
     case 123:  // all notes off
-      synthAllNotesOff();
+      playAllNotesOff();  // also stops the sequencer and arpeggiator
       break;
     case 121:  // reset all controllers
+      playSustain(false);
       synthResetControllers();
       break;
     default:
@@ -74,12 +76,12 @@ void midiInputHandle(uint8_t status, uint8_t first, uint8_t second) {
     switch (type) {
       case 0x90:
         if (second > 0) {
-          synthNoteOn(first, second);
+          playNoteOn(first, second);
           break;
         }
         [[fallthrough]];  // Note On with velocity 0 is a Note Off
       case 0x80:
-        synthNoteOff(first);
+        playNoteOff(first);
         break;
       case 0xB0:
         handleControlChange(first, second);

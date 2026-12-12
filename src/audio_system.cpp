@@ -109,6 +109,10 @@ struct OutputI2SAccess : AudioOutputI2S {
   static bool haveFirstBlock() { return block_left_1st != nullptr; }
 };
 
+struct InputI2SAccess : AudioInputI2S {
+  static DMAChannel &channel() { return dma; }
+};
+
 }  // namespace
 
 void AudioLatencyProbe::markNoteOn() {
@@ -154,7 +158,10 @@ void AudioDeadlineMonitor::update() {
 
 void AudioLatencyProbe::update() {
   startCycles_ = ARM_DWT_CYCCNT;
-  startHalf_ = OutputI2SAccess::samplesLeft() <= AUDIO_BLOCK_SAMPLES;
+  const uint32_t left = OutputI2SAccess::samplesLeft();
+  startHalf_ = left <= AUDIO_BLOCK_SAMPLES;
+  startFrame_ = (AUDIO_BLOCK_SAMPLES - min(left / 2, static_cast<uint32_t>(AUDIO_BLOCK_SAMPLES))) %
+                (AUDIO_BLOCK_SAMPLES / 2);
   if (!pending_) {
     return;
   }
@@ -500,6 +507,51 @@ AudioConnection micToRecordQueue(microphoneInput, 0, microphoneRecordQueue, 0);
 AudioConnection micToPeak(microphoneInput, 0, microphonePeak, 0);
 AudioConnection micToRms(microphoneInput, 0, microphoneRms, 0);
 AudioConnection inputRightToLoopback(microphoneInput, 1, loopbackRightQueue, 0);
+
+bool audioAlignUpdates() {
+  constexpr uint32_t HALF = AUDIO_BLOCK_SAMPLES / 2;
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    delay(5);  // a few updates at the current phase
+    const uint32_t shift = (UPDATE_START_FRAME + HALF - latencyProbe.startFrame()) % HALF;
+    if (shift == 0) {
+      return true;
+    }
+    // Move the input DMA's place in its buffer forward by `shift` frames (two
+    // 16-bit transfers each, so left and right stay paired): it wraps, and
+    // the update runs, that much sooner from then on. The receiver (which
+    // runs while the transmitter does) and the output carry on untouched;
+    // the input FIFO holds the few words that arrive meanwhile. The skipped
+    // part of the buffer is heard once, as stale microphone samples. Done
+    // within one half of the buffer, so no half-buffer interrupt is missed.
+    DMAChannel &dma = InputI2SAccess::channel();
+    const uint32_t skip = 2 * shift;  // transfers
+    constexpr uint32_t TRANSFERS = 2 * AUDIO_BLOCK_SAMPLES;
+    constexpr uint32_t HALF_TRANSFERS = TRANSFERS / 2;
+    auto fits = [&](uint32_t left) {
+      return left > skip + 1 && (left > HALF_TRANSFERS) == (left - skip > HALF_TRANSFERS);
+    };
+    __disable_irq();
+    const uint32_t started = ARM_DWT_CYCCNT;
+    while (ARM_DWT_CYCCNT - started < 2 * (F_CPU_ACTUAL / 1000)) {  // at most 2 ms
+      if (!fits(dma.TCD->CITER_ELINKNO)) {
+        continue;
+      }
+      dma.disable();
+      while (dma.TCD->CSR & DMA_TCD_CSR_ACTIVE) {
+      }
+      const uint32_t left = dma.TCD->CITER_ELINKNO;
+      if (fits(left)) {
+        dma.TCD->CITER_ELINKNO = left - skip;
+        dma.TCD->DADDR = reinterpret_cast<void *>(reinterpret_cast<uint32_t>(dma.TCD->DADDR) +
+                                                  skip * sizeof(int16_t));
+      }
+      dma.enable();
+      break;
+    }
+    __enable_irq();
+  }
+  return false;
+}
 
 void audioSetup() {
   AudioMemory(AUDIO_MEMORY_BLOCKS);

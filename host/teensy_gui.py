@@ -28,6 +28,7 @@ from PyQt5.QtWidgets import (
 
 import teensy_protocol as tp
 from effects import EffectsPanel
+from sequencer_panel import SequencerPanel
 from envelope_filter import EnvelopeFilterPanel, envelope_curve, filter_response, voice_cutoff
 from modulation import LIVE_SHAPES, ModulationTable, simulate
 from teensy_protocol import Cmd, Evt, Status
@@ -1183,9 +1184,10 @@ class LatencyTab(QWidget):
     SPEED_OF_SOUND_M_PER_MS = 0.343
     NOTES_KEPT = 300
     GOOD_MS, OK_MS = 7.0, 10.0      # colour thresholds for the total
-    # Measured: an audio update starts about 0.45 ms into the DAC's half-buffer,
-    # leaving about 250 us to queue its block before that half ends.
-    UPDATE_BUDGET_US = 250
+    # The board starts every audio update at frame 17 of the DAC's 32-frame
+    # half-buffer, leaving 15 frames (340 us) to queue its block; telemetry
+    # reports the frame it actually measures.
+    UPDATE_BUDGET_US = 340
 
     def __init__(self, app: "MainWindow"):
         super().__init__()
@@ -1278,6 +1280,7 @@ class LatencyTab(QWidget):
         self.loop_avg_ms = t["loop_avg_us"] / 1000
         self.loop_max.append(t["loop_max_us"] / 1000)
         self.deadlines.append((t["late_updates"], t["update_max_us"]))
+        self.UPDATE_BUDGET_US = round((32 - t["update_start_frame"]) * 1e6 / 44100)
         late = sum(d[0] for d in self.deadlines)
         worst = max(d[1] for d in self.deadlines)
         self.deadline.setText(f"{worst} µs")
@@ -1659,6 +1662,16 @@ class MainWindow(QMainWindow):
             lambda: self.send(Cmd.SET_MASTER, **self.effects.values()))
         self.effects.changed.connect(self._master_sender.trigger)
         self.effects.panic.connect(lambda: self.send(Cmd.STOP_AUDIO))
+        self.sequencer = SequencerPanel()
+        self._tempo_sender = ThrottledSender(
+            lambda: self.send(Cmd.SET_TEMPO, **self.sequencer.tempo()))
+        self._arp_sender = ThrottledSender(lambda: self.send(Cmd.SET_ARP, **self.sequencer.arp()))
+        self._pattern_sender = ThrottledSender(
+            lambda: self.send(Cmd.SET_SEQUENCER, **self.sequencer.pattern()))
+        self.sequencer.tempoChanged.connect(self._tempo_sender.trigger)
+        self.sequencer.arpChanged.connect(self._arp_sender.trigger)
+        self.sequencer.patternChanged.connect(self._pattern_sender.trigger)
+        self.sequencer.runRequested.connect(lambda run: self.send(Cmd.SEQUENCER_RUN, run=int(run)))
         self.recorder = RecorderTab(self)
         self.power = PowerTab(self)
         self.latency_status = QLabel("")
@@ -1666,6 +1679,7 @@ class MainWindow(QMainWindow):
         self.diagnostics = DiagnosticsTab(self)
         self.tabs.addTab(self.synth, "Synth")
         self.tabs.addTab(self.effects, "Effects")
+        self.tabs.addTab(self.sequencer, "Sequencer")
         self.tabs.addTab(self.recorder, "Recorder")
         self.tabs.addTab(self.latency, "Latency")
         self.tabs.addTab(self.power, "Power")
@@ -1818,6 +1832,7 @@ class MainWindow(QMainWindow):
             self.power.telemetry(e.fields)
             self.latency.telemetry(e.fields)
             self.effects.telemetry(e.fields)
+            self.sequencer.telemetry(e.fields)
             self.synth.voice_leds.set_masks(e["voices_sounding"], e["voices_held"])
             self.audio_status.setText(
                 f"audio CPU {e['audio_cpu']:.1f}% (max {e['audio_cpu_max']:.1f}%)   "
@@ -1851,6 +1866,12 @@ class MainWindow(QMainWindow):
             self.synth.apply_settings(e.fields)
             if not self._master_sender.busy():  # a reply to an older value: see ThrottledSender
                 self.effects.apply(e["master"])
+            if not self._tempo_sender.busy():
+                self.sequencer.apply_tempo(e["tempo"])
+            if not self._arp_sender.busy():
+                self.sequencer.apply_arp(e["arp"])
+            if not self._pattern_sender.busy():
+                self.sequencer.apply_pattern(e["sequencer"])
             self.latency.set_attack(e["attack_ms"])
         elif kind == Evt.RECORDING_DONE:
             self.recorder.recording_done(e.fields)

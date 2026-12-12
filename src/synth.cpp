@@ -2,6 +2,7 @@
 
 #include "audio_system.h"
 #include "recorder.h"
+#include "sequencer.h"
 
 namespace {
 
@@ -847,10 +848,12 @@ const SynthSettings &synthSettings() {
 
 void synthSettingsToWire(protocol::SettingsBody &body) {
   toWire(settings, body);
+  sequencerToWire(body, false);
 }
 
 void synthDefaultsToWire(protocol::SettingsBody &body) {
   toWire(DEFAULTS, body);
+  sequencerToWire(body, true);
 }
 
 FilterSettings synthFilterFromWire(const protocol::FilterWire &w) {

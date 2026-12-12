@@ -9,7 +9,7 @@
 
 namespace protocol {
 
-constexpr uint32_t VERSION = 10;
+constexpr uint32_t VERSION = 11;
 
 // Recording file names (no folder), NUL-padded.
 constexpr size_t NAME_LENGTH = 40;
@@ -29,6 +29,10 @@ enum class Command : uint8_t {
   SetMidiOptions = 0x18,
   MidiInject = 0x19,
   SetMaster = 0x1A,
+  SetTempo = 0x1B,
+  SetArp = 0x1C,
+  SetSequencer = 0x1D,
+  SequencerRun = 0x1E,
   RecordStart = 0x20,
   PlayFile = 0x21,
   DownloadFile = 0x22,
@@ -156,6 +160,37 @@ struct __attribute__((packed)) MasterWire {
   float reverbDamping;  // 0..1
   float reverbMix;      // 0..1
 };
+// The clock shared by the arpeggiator and the step sequencer. 8 bytes.
+struct __attribute__((packed)) TempoWire {
+  float bpm;    // 30..300
+  float swing;  // 0..0.5: every second step is late by this fraction of a step
+};
+// 9 bytes.
+struct __attribute__((packed)) ArpWire {
+  uint8_t enabled;
+  uint8_t mode;      // 0 up, 1 down, 2 up-down, 3 random, 4 as played
+  uint8_t octaves;   // 1..4
+  uint8_t division;  // 0 1/4, 1 1/8, 2 1/8 triplet, 3 1/16, 4 1/16 triplet, 5 1/32
+  float gate;        // 0.05..1: note length as a fraction of a step
+  uint8_t latch;     // keep playing after the keys are released
+};
+struct __attribute__((packed)) StepWire {
+  uint8_t on;
+  uint8_t note;      // 0..127
+  uint8_t velocity;  // 1..127
+};
+constexpr size_t SEQUENCER_STEPS = 16;
+// 55 bytes.
+struct __attribute__((packed)) SequencerWire {
+  uint8_t length;    // 1..16 steps
+  uint8_t division;  // as ArpWire
+  float gate;        // 0.05..1
+  uint8_t keyTranspose;  // while running, keys transpose the pattern (C4 = as written)
+  StepWire steps[SEQUENCER_STEPS];
+};
+struct __attribute__((packed)) SequencerRunBody {
+  uint8_t run;
+};
 struct __attribute__((packed)) NoteOnBody {
   uint8_t note;
   uint8_t velocity;
@@ -208,6 +243,9 @@ struct __attribute__((packed)) SettingsBody {
   float sustain;
   FilterWire filter;
   MasterWire master;
+  TempoWire tempo;
+  ArpWire arp;
+  SequencerWire sequencer;
 };
 
 struct __attribute__((packed)) AckBody {
@@ -243,6 +281,9 @@ struct __attribute__((packed)) TelemetryBody {
   float limiterDb;         // the limiter's largest gain reduction, dB
   uint16_t lateUpdates;    // audio updates that missed the DAC's deadline
   uint16_t updateMaxUs;    // longest time from an update's start to queuing its block
+  uint8_t sequencerStep;   // the step playing, 0..15; 0xFF when stopped
+  uint8_t arpNote;         // the arpeggiator's note; 0xFF when it isn't playing
+  uint8_t updateStartFrame;  // frame of the DAC's half-buffer where audio updates start
 };
 
 // Sent for each audio update that starts a note (notes struck together share

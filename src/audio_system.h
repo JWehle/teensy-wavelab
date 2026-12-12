@@ -146,12 +146,16 @@ class AudioLatencyProbe : public AudioStream {
   // and the longest time from an update's start to queuing its block, since
   // the previous call.
   void takeDeadlineStats(uint16_t &late, uint16_t &maxUs);
+  // The stereo frame of the DAC's half-buffer (0..31) at which the last
+  // update started: the update has until frame 32 to queue its block.
+  uint8_t startFrame() const { return startFrame_; }
   void update() override;
 
  private:
   friend class AudioDeadlineMonitor;
   uint32_t startCycles_ = 0;
   bool startHalf_ = false;  // which half of its buffer the DMA was sending
+  volatile uint8_t startFrame_ = 0;
   volatile uint16_t late_ = 0;
   volatile uint32_t maxCycles_ = 0;
   volatile bool pending_ = false;
@@ -265,3 +269,16 @@ extern AudioMixer4 outputMixerLeft;
 extern AudioMixer4 outputMixerRight;
 
 void audioSetup();
+
+// Where in the DAC's half-buffer each audio update starts. The update runs
+// when the I2S input's DMA wraps, so this is the input's phase against the
+// output's, which otherwise falls wherever startup timing happens to put it
+// (a code change elsewhere can move it a frame). Frame 17 leaves 15 frames
+// (340 us) for the update to queue its block: about 80 us more than the
+// fullest patch needs. A frame later would cut 23 us of key-to-sound delay
+// but risk missing the deadline, which costs 725 us.
+constexpr uint8_t UPDATE_START_FRAME = 17;
+// Shifts the input's phase until updates start at UPDATE_START_FRAME, by
+// moving the input DMA's place in its buffer. Takes about 20 ms; call once from setup(). Returns false if it
+// didn't settle.
+bool audioAlignUpdates();

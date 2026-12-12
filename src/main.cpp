@@ -11,6 +11,7 @@
 #include "presets.h"
 #include "protocol.h"
 #include "recorder.h"
+#include "sequencer.h"
 #include "synth.h"
 
 namespace {
@@ -115,6 +116,9 @@ void sendTelemetry() {
   latencyProbe.takeDeadlineStats(lateUpdates, updateMaxUs);
   body.lateUpdates = lateUpdates;
   body.updateMaxUs = updateMaxUs;
+  body.sequencerStep = sequencerStep();
+  body.arpNote = arpNote();
+  body.updateStartFrame = latencyProbe.startFrame();
   protocol::sendBody(protocol::Event::Telemetry, body);
   micPeak = 0.0f;
   analogInputPeak = 0.0f;
@@ -197,6 +201,43 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       return Status::Ok;
     }
 
+    case Command::SetTempo: {
+      protocol::TempoWire request;
+      if (!readBody(body, length, request) || !sequencerSetTempo(tempoFromWire(request))) {
+        return Status::BadRequest;
+      }
+      sendSettings();
+      return Status::Ok;
+    }
+
+    case Command::SetArp: {
+      protocol::ArpWire request;
+      if (!readBody(body, length, request) || !sequencerSetArp(arpFromWire(request))) {
+        return Status::BadRequest;
+      }
+      sendSettings();
+      return Status::Ok;
+    }
+
+    case Command::SetSequencer: {
+      protocol::SequencerWire request;
+      if (!readBody(body, length, request) ||
+          !sequencerSetPattern(patternFromWire(request))) {
+        return Status::BadRequest;
+      }
+      sendSettings();
+      return Status::Ok;
+    }
+
+    case Command::SequencerRun: {
+      protocol::SequencerRunBody request;
+      if (!readBody(body, length, request) || request.run > 1) {
+        return Status::BadRequest;
+      }
+      sequencerRun(request.run == 1);
+      return Status::Ok;
+    }
+
     case Command::SetFilter: {
       protocol::FilterWire request;
       if (!readBody(body, length, request) || !synthSetFilter(synthFilterFromWire(request))) {
@@ -223,7 +264,7 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
           request.velocity == 0 || request.velocity > 127) {
         return Status::BadRequest;
       }
-      synthNoteOn(request.note, request.velocity);
+      playNoteOn(request.note, request.velocity);
       return Status::Ok;
     }
 
@@ -232,12 +273,12 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       if (!readBody(body, length, request) || request.note > 127) {
         return Status::BadRequest;
       }
-      synthNoteOff(request.note);
+      playNoteOff(request.note);
       return Status::Ok;
     }
 
     case Command::AllNotesOff:
-      synthAllNotesOff();
+      playAllNotesOff();
       return Status::Ok;
 
     case Command::SetMidiOptions: {
@@ -333,7 +374,7 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
     case Command::StopAudio:
       recorderStop();
       stopTestSound();
-      synthAllNotesOff();
+      playAllNotesOff();  // and stop the sequencer
       masterBus.clearEffects();  // cut delay and reverb tails too
       return Status::Ok;
 
@@ -365,12 +406,14 @@ void setup() {
   midiInputSetup();
   powerSetup();
   presetsSetup();  // restore the settings from before the last reset
+  audioAlignUpdates();  // give every audio update the same, ample deadline
 }
 
 void loop() {
   const uint32_t startedAt = micros();
   protocol::poll(onPacket);
   midiInputService();
+  sequencerService();
   synthService();
   presetsService();
   recorderService();

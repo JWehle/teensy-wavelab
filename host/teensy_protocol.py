@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import serial
 from serial.tools import list_ports
 
-PROTOCOL_VERSION = 10
+PROTOCOL_VERSION = 11
 NAME_LENGTH = 40  # recording file and preset names, NUL-padded
 TEENSY_USB_VID = 0x16C0
 
@@ -86,6 +86,10 @@ class Cmd(IntEnum):
     SET_MIDI_OPTIONS = 0x18
     MIDI_INJECT = 0x19
     SET_MASTER = 0x1A
+    SET_TEMPO = 0x1B
+    SET_ARP = 0x1C
+    SET_SEQUENCER = 0x1D
+    SEQUENCER_RUN = 0x1E
     RECORD_START = 0x20
     PLAY_FILE = 0x21
     DOWNLOAD_FILE = 0x22
@@ -194,6 +198,52 @@ MASTER_SIZE = struct.calcsize(MASTER_FORMAT)
 MASTER_FLAGS = ("dc_block", "limiter", "chorus_on", "delay_on", "delay_ping_pong", "reverb_on")
 
 
+# The clock shared by the arpeggiator and the sequencer (TempoWire).
+TEMPO_FORMAT = "<ff"
+TEMPO_FIELDS = ("bpm", "swing")
+TEMPO_SIZE = struct.calcsize(TEMPO_FORMAT)
+
+
+class ArpMode(IntEnum):
+    UP = 0
+    DOWN = 1
+    UP_DOWN = 2
+    RANDOM = 3
+    AS_PLAYED = 4
+
+
+# Note lengths of a step, and how many fit in a beat.
+DIVISIONS = (("1/4", 1), ("1/8", 2), ("1/8 triplet", 3), ("1/16", 4), ("1/16 triplet", 6),
+             ("1/32", 8))
+
+# The arpeggiator (ArpWire).
+ARP_FORMAT = "<BBBBfB"
+ARP_FIELDS = ("enabled", "mode", "octaves", "division", "gate", "latch")
+ARP_SIZE = struct.calcsize(ARP_FORMAT)
+
+# The step sequencer (SequencerWire): a header, then on/note/velocity per step.
+SEQUENCER_STEPS = 16
+SEQUENCER_HEAD_FORMAT = "<BBfB"
+SEQUENCER_HEAD_FIELDS = ("length", "division", "gate", "key_transpose")
+SEQUENCER_FORMAT = SEQUENCER_HEAD_FORMAT + f"{3 * SEQUENCER_STEPS}B"
+SEQUENCER_SIZE = struct.calcsize(SEQUENCER_FORMAT)
+
+
+def pack_sequencer(length: int, division: int, gate: float, key_transpose: int,
+                   steps: List[Dict[str, int]]) -> bytes:
+    flat = [value for step in steps for value in (step["on"], step["note"], step["velocity"])]
+    return struct.pack(SEQUENCER_FORMAT, length, division, gate, key_transpose, *flat)
+
+
+def unpack_sequencer(body: bytes, offset: int = 0) -> Dict[str, Any]:
+    values = struct.unpack_from(SEQUENCER_FORMAT, body, offset)
+    result: Dict[str, Any] = dict(zip(SEQUENCER_HEAD_FIELDS, values))
+    flat = values[len(SEQUENCER_HEAD_FIELDS):]
+    result["steps"] = [{"on": flat[i], "note": flat[i + 1], "velocity": flat[i + 2]}
+                       for i in range(0, len(flat), 3)]
+    return result
+
+
 class RecordSource(IntEnum):
     MICROPHONE = 0
     SYNTH = 1  # the synth's output (resampling), starting at its first sound
@@ -234,6 +284,9 @@ COMMAND_FORMATS: Dict[Cmd, Tuple[str, Tuple[str, ...]]] = {
     Cmd.SET_ENVELOPE: ("<ffff", ("attack_ms", "decay_ms", "sustain", "release_ms")),
     Cmd.SET_FILTER: (FILTER_FORMAT, FILTER_FIELDS),
     Cmd.SET_MASTER: (MASTER_FORMAT, MASTER_FIELDS),
+    Cmd.SET_TEMPO: (TEMPO_FORMAT, TEMPO_FIELDS),
+    Cmd.SET_ARP: (ARP_FORMAT, ARP_FIELDS),
+    Cmd.SEQUENCER_RUN: ("<B", ("run",)),
     Cmd.NOTE_ON: ("<BB", ("note", "velocity")),
     Cmd.NOTE_OFF: ("<B", ("note",)),
     Cmd.TEST_SOUND: ("<B", ("kind",)),
@@ -256,13 +309,14 @@ EVENT_FORMATS: Dict[Evt, Tuple[str, Tuple[str, ...]]] = {
     Evt.PONG: ("<IIBIBB", ("protocol_version", "uptime_ms", "power_sensor_found",
                            "sample_rate", "sd_card_present", "voice_count")),
     Evt.ACK: ("<BB", ("command", "status")),
-    Evt.TELEMETRY: ("<IBffffHHBIIIffBBfhBBIHfffHH", (
+    Evt.TELEMETRY: ("<IBffffHHBIIIffBBfhBBIHfffHHBBB", (
         "uptime_ms", "power_valid", "bus_volts", "current_ma", "audio_cpu",
         "audio_cpu_max", "audio_memory", "audio_memory_max", "audio_mode",
         "recorded_samples", "playback_position", "target_samples",
         "mic_peak", "mic_rms", "voices_sounding", "voices_held", "analog_peak",
         "pitch_bend", "mod_wheel", "sustain", "loop_max_us", "loop_avg_us",
-        "bus_peak", "output_peak", "limiter_db", "late_updates", "update_max_us")),
+        "bus_peak", "output_peak", "limiter_db", "late_updates", "update_max_us",
+        "sequencer_step", "arp_note", "update_start_frame")),
     Evt.MIDI_MESSAGE: ("<BBB", ("status", "data1", "data2")),
     Evt.RECORDING_DONE: (f"<BIHfhhI{NAME_LENGTH}s", (
         "result", "samples", "peak", "rms", "minimum", "maximum", "dropped_blocks", "name")),
@@ -321,7 +375,9 @@ def _from_wire(value: Any) -> Any:
 
 def encode_command(command: Cmd, **values: Any) -> bytes:
     body = b""
-    if command in COMMAND_FORMATS:
+    if command == Cmd.SET_SEQUENCER:
+        body = pack_sequencer(**values)
+    elif command in COMMAND_FORMATS:
         fmt, names = COMMAND_FORMATS[command]
         body = struct.pack(fmt, *(_to_wire(values[name]) for name in names))
     elif values:
@@ -353,7 +409,10 @@ def decode_event(packet: bytes) -> Optional[Event]:
         adsr_at = options_at + 2
         filter_at = adsr_at + 8
         master_at = filter_at + FILTER_SIZE
-        if len(body) != master_at + MASTER_SIZE:
+        tempo_at = master_at + MASTER_SIZE
+        arp_at = tempo_at + TEMPO_SIZE
+        sequencer_at = arp_at + ARP_SIZE
+        if len(body) != sequencer_at + SEQUENCER_SIZE:
             return None
         attack_ms, release_ms = struct.unpack_from("<ff", body)
         sections = [dict(zip(SECTION_FIELDS, struct.unpack_from(SECTION_FORMAT, body,
@@ -370,10 +429,14 @@ def decode_event(packet: bytes) -> Optional[Event]:
         master = dict(zip(MASTER_FIELDS, struct.unpack_from(MASTER_FORMAT, body, master_at)))
         for flag in MASTER_FLAGS:
             master[flag] = bool(master[flag])
+        tempo = dict(zip(TEMPO_FIELDS, struct.unpack_from(TEMPO_FORMAT, body, tempo_at)))
+        arp = dict(zip(ARP_FIELDS, struct.unpack_from(ARP_FORMAT, body, arp_at)))
+        sequencer = unpack_sequencer(body, sequencer_at)
         return Event(kind, {"attack_ms": attack_ms, "decay_ms": decay_ms, "sustain": sustain,
                             "release_ms": release_ms, "sections": sections,
                             "bend_range": bend_range, "midi_channel": midi_channel,
-                            "filter": filter_, "master": master})
+                            "filter": filter_, "master": master, "tempo": tempo,
+                            "arp": arp, "sequencer": sequencer})
     if kind == Evt.RECORDING_CHUNK:
         (offset,) = struct.unpack_from("<I", body)
         return Event(kind, {"offset": offset}, body[4:])
