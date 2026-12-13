@@ -62,6 +62,8 @@ SynthSettings settings = {
      false, 0.8f, 0.5f, 0.5f,
      false, 350.0f, 0.35f, 0.6f, 0.3f, true,
      false, 0.6f, 0.5f, 0.25f},
+    // Crusher off; when switched on, a clear 8-bit sound at 11 kHz.
+    {false, 8.0f, 11025.0f, 0.0f, 1.0f},
 };
 const SynthSettings DEFAULTS = settings;
 FilterType filterRouted = FilterType::Off;  // the routing audioSetup() made
@@ -515,6 +517,8 @@ void toWire(const SynthSettings &from, protocol::SettingsBody &body) {
                  m.delayOn,       m.delayMs,      m.delayFeedback, m.delayTone,
                  m.delayMix,      m.delayPingPong, m.reverbOn,     m.reverbSize,
                  m.reverbDamping, m.reverbMix};
+  const CrusherSettings &c = from.crusher;
+  body.crusher = {c.on, c.bits, c.rateHz, c.drive, c.mix};
 }
 
 // Filter settings shared by every voice: envelope shape and direction,
@@ -618,6 +622,7 @@ void synthSetup() {
   applyShapes();
   applyAllVoices();
   masterBus.configure(settings.master);
+  masterBus.configureCrusher(settings.crusher);
 }
 
 void synthNoteOn(uint8_t note, uint8_t velocity) {
@@ -842,6 +847,17 @@ bool synthSetMaster(const MasterSettings &m) {
   return true;
 }
 
+bool synthSetCrusher(const CrusherSettings &c) {
+  if (!inRange(c.bits, 1.0f, 16.0f) || !inRange(c.rateHz, 1000.0f, 44100.0f) ||
+      !inRange(c.drive, 0.0f, 1.0f) || !inRange(c.mix, 0.0f, 1.0f)) {
+    return false;
+  }
+  settings.crusher = c;
+  ++changeCount;
+  masterBus.configureCrusher(c);
+  return true;
+}
+
 const SynthSettings &synthSettings() {
   return settings;
 }
@@ -869,7 +885,12 @@ MasterSettings synthMasterFromWire(const protocol::MasterWire &w) {
           w.reverbDamping, w.reverbMix};
 }
 
-ModSection synthSectionFromWire(const protocol::ModSectionWire &w) {
+CrusherSettings synthCrusherFromWire(const protocol::CrusherWire &w) {
+  return {w.on != 0, w.bits, w.rateHz, w.drive, w.mix};
+}
+
+ModSection synthSectionFromWire(
+const protocol::ModSectionWire &w) {
   return {w.enabled != 0,  static_cast<Shape>(w.shape), w.frequencyFromMidi != 0,
           w.frequency,     static_cast<LevelSource>(w.levelSource), w.level,
           w.offset,        w.symmetry,                  w.phaseDegrees};

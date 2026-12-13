@@ -101,6 +101,13 @@ class Tester:
         values.update(overrides)
         return self.command(Cmd.SET_MASTER, **values)
 
+    CRUSHER_DEFAULTS = dict(on=0, bits=8.0, rate_hz=11025.0, drive=0.0, mix=1.0)
+
+    def crusher(self, **overrides) -> List[tp.Event]:
+        values = dict(self.CRUSHER_DEFAULTS)
+        values.update(overrides)
+        return self.command(Cmd.SET_CRUSHER, **values)
+
     def peaks(self, seconds: float) -> Dict[str, float]:
         """The highest bus and output peaks and limiter reduction over a time."""
         self.link.send(Cmd.SET_TELEMETRY, period_ms=50)
@@ -186,6 +193,7 @@ class Tester:
                      release_ms=30.0)
         self.filter(type=tp.FilterType.OFF)
         self.master()
+        self.crusher()
         self.command(Cmd.SET_MIDI_OPTIONS, bend_range=2, midi_channel=0)
         self.command(Cmd.SEQUENCER_RUN, run=0)
         self.command(Cmd.SET_TEMPO, bpm=120.0, swing=0.0)
@@ -433,6 +441,23 @@ class Tester:
                 break
         else:
             self.check("out-of-range master values rejected", True)
+        events = self.crusher(on=1, bits=6.5, rate_hz=8000.0, drive=0.25, mix=0.75)
+        settings = next((e for e in events if e.type == Evt.SETTINGS), None)
+        self.check("crusher settings accepted", self.status(events, Cmd.SET_CRUSHER) == Status.OK
+                   and settings is not None and settings["crusher"]["on"] is True
+                   and settings["crusher"]["bits"] == 6.5
+                   and settings["crusher"]["rate_hz"] == 8000.0)
+        for label, bad in (("0.5 bits", dict(bits=0.5)), ("17 bits", dict(bits=17.0)),
+                           ("rate 999 Hz", dict(rate_hz=999.0)),
+                           ("rate 44101 Hz", dict(rate_hz=44101.0)),
+                           ("drive 1.5", dict(drive=1.5)), ("mix -0.1", dict(mix=-0.1)),
+                           ("on 2", dict(on=2))):
+            if self.status(self.crusher(**bad), Cmd.SET_CRUSHER) != Status.BAD_REQUEST:
+                self.check(f"crusher {label} rejected", False)
+                break
+        else:
+            self.check("out-of-range crusher values rejected", True)
+        self.crusher()
 
         # Four full-scale sines sum to about 4x full scale.
         self.section(0, shape=tp.Shape.SINE, frequency_from_midi=1, frequency=1.0, level=2.97)
@@ -506,6 +531,7 @@ class Tester:
         self.master(**everything)
         self.default_patch()
         self.master(**everything)
+        self.crusher(on=1, bits=7.5, rate_hz=9000.0, drive=0.3, mix=0.8)
         self.section(1, shape=tp.Shape.SINE, frequency=5.0, level=0.02)
         self.section(2, shape=tp.Shape.SINE, frequency=6.0, level=0.3)
         self.filter(type=tp.FilterType.LOW_PASS_24, sustain=1.0)
@@ -515,7 +541,8 @@ class Tester:
         p = self.peaks(1.5)
         cpu = p["audio_cpu_max"]
         self.link.send(Cmd.ALL_NOTES_OFF)
-        print(f"        8 voices, FM + AM, 24 dB filter, every effect   CPU max {cpu:5.1f} %   "
+        print(f"        8 voices, FM + AM, 24 dB filter, every effect + crusher   "
+              f"CPU max {cpu:5.1f} %   "
               f"update to DAC queue max {p['update_max_us']} us")
         self.check("full patch: 8 voices under 30 % CPU", cpu < 30.0)
         # Each update must queue its block within about 0.25 ms of starting, or
@@ -770,6 +797,69 @@ class Tester:
         finally:
             self.default_patch()
 
+    def crusher_sound(self) -> None:
+        print("Bitcrusher (from recordings of the synth)")
+        self.quiet()
+        # One sine at 0.67 of full scale. The recording is the bus after the
+        # limiter, which leaves it alone (it never exceeds full scale).
+        self.section(0, shape=tp.Shape.SINE, frequency_from_midi=1, frequency=1.0, level=2.0)
+
+        def note(**crusher) -> List[int]:
+            self.crusher(**crusher)
+
+            def play() -> None:
+                self.link.send(Cmd.NOTE_ON, note=60, velocity=100)
+                time.sleep(0.3)
+                self.link.send(Cmd.NOTE_OFF, note=60)
+
+            return self.resample(500, play) or []
+
+        try:
+            samples = note(on=1, bits=4.0, rate_hz=44100.0)
+            # 4 bits: steps of 1/8 full scale; 0 is a step, so silence stays 0.
+            step = 32767 / 8
+            off_grid = sum(1 for s in samples if abs(s / step - round(s / step)) * step > 1.5)
+            levels = sorted(set(samples))
+            self.check("4 bits: every sample on a 1/8 full-scale step",
+                       len(samples) > 10000 and off_grid == 0 and 5 <= len(levels) <= 17,
+                       f"{len(levels)} levels, {off_grid} samples off the steps")
+            self.check("4 bits: silence after the note is exactly 0",
+                       bool(samples) and all(s == 0 for s in samples[-2000:]))
+            samples = note(on=1, bits=16.0, rate_hz=4410.0)
+            loud = samples[2000:12000]
+            runs, length = [], 1
+            for a, b in zip(loud, loud[1:]):
+                if a == b:
+                    length += 1
+                else:
+                    runs.append(length)
+                    length = 1
+            runs = runs[1:]  # the first may be cut short
+            tens = sum(1 for r in runs if r == 10)
+            self.check("4410 Hz: each sample held for 10",
+                       len(runs) > 500 and tens >= 0.9 * len(runs)
+                       and all(9 <= r <= 11 for r in runs),
+                       f"{len(runs)} runs, {tens} of 10, {min(runs, default=0)}.."
+                       f"{max(runs, default=0)}")
+            samples = note(on=1, bits=4.0, rate_hz=44100.0, mix=0.0)
+            self.check("mix 0: the clean sound", len(set(samples)) > 1000,
+                       f"{len(set(samples))} levels")
+            self.section(0, shape=tp.Shape.SINE, frequency_from_midi=1, frequency=1.0, level=0.5)
+            samples = note(on=1, bits=16.0, rate_hz=44100.0, drive=1.0)
+            clipped = sum(1 for s in samples[2000:12000] if abs(s) >= 32700)
+            self.check("drive +24 dB: a quarter-scale sine clips at full scale",
+                       clipped > 5000, f"{clipped} of 10000 samples at full scale")
+            # Its cost: notes still reach the DAC as fast as without it.
+            self.crusher(on=1, bits=6.0, rate_hz=6000.0)
+            latencies = self.note_latencies(40)
+            if latencies:
+                print(f"        crusher on: note-on to DAC median "
+                      f"{latencies[len(latencies) // 2]:.2f} ms, max {latencies[-1]:.2f} ms")
+            self.check("crusher adds no latency (max under 2.5 ms)",
+                       bool(latencies) and latencies[-1] < 2.5)
+        finally:
+            self.default_patch()
+
     def record(self, ms: int) -> Optional[Dict]:
         local = calendar.timegm(time.localtime())
         self.link.send(Cmd.RECORD_START, duration_ms=ms, local_time=local, source=0)
@@ -913,6 +1003,7 @@ class Tester:
         self.command(Cmd.SET_MIDI_OPTIONS, bend_range=5, midi_channel=9)
         self.command(Cmd.SET_TEMPO, bpm=133.0, swing=0.25)
         self.arp(mode=tp.ArpMode.DOWN, octaves=3, latch=1)
+        self.crusher(on=1, bits=5.5, rate_hz=7000.0, drive=0.5, mix=0.6)
         self.pattern([40, 41, 42], gate=0.75)
         events = self.command(Cmd.SAVE_PRESET, wait=2, name=name)
         self.check("save preset", self.status(events, Cmd.SAVE_PRESET) == Status.OK)
@@ -934,7 +1025,10 @@ class Tester:
             and settings["tempo"]["bpm"] == 133.0 and settings["arp"]["octaves"] == 3
             and settings["arp"]["mode"] == tp.ArpMode.DOWN and settings["arp"]["latch"] == 1
             and settings["sequencer"]["length"] == 3 and settings["sequencer"]["gate"] == 0.75
-            and settings["sequencer"]["steps"][2]["note"] == 42)
+            and settings["sequencer"]["steps"][2]["note"] == 42
+            and settings["crusher"]["on"] and settings["crusher"]["bits"] == 5.5
+            and settings["crusher"]["rate_hz"] == 7000.0 and settings["crusher"]["drive"] == 0.5
+            and abs(settings["crusher"]["mix"] - 0.6) < 1e-6)
         self.check("preset restores every value", restored)
         self.link.send(Cmd.LIST_PRESETS)
         events = self.collect(3, lambda e: e.type == Evt.PRESET_LIST_END)
@@ -993,6 +1087,8 @@ def main() -> int:
         if not args.skip_sd:
             tester.sd_card()
             tester.sequencer_timing()
+            tester.crusher_sound()
+
             tester.presets()
         tester.dac()
     finally:

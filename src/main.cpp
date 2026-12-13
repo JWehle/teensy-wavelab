@@ -201,7 +201,18 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       return Status::Ok;
     }
 
+    case Command::SetCrusher: {
+      protocol::CrusherWire request;
+      if (!readBody(body, length, request) || request.on > 1 ||
+          !synthSetCrusher(synthCrusherFromWire(request))) {
+        return Status::BadRequest;
+      }
+      sendSettings();
+      return Status::Ok;
+    }
+
     case Command::SetTempo: {
+
       protocol::TempoWire request;
       if (!readBody(body, length, request) || !sequencerSetTempo(tempoFromWire(request))) {
         return Status::BadRequest;

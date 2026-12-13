@@ -9,7 +9,7 @@
 
 namespace protocol {
 
-constexpr uint32_t VERSION = 11;
+constexpr uint32_t VERSION = 12;
 
 // Recording file names (no folder), NUL-padded.
 constexpr size_t NAME_LENGTH = 40;
@@ -33,6 +33,7 @@ enum class Command : uint8_t {
   SetArp = 0x1C,
   SetSequencer = 0x1D,
   SequencerRun = 0x1E,
+  SetCrusher = 0x1F,
   RecordStart = 0x20,
   PlayFile = 0x21,
   DownloadFile = 0x22,
@@ -160,6 +161,14 @@ struct __attribute__((packed)) MasterWire {
   float reverbDamping;  // 0..1
   float reverbMix;      // 0..1
 };
+// The bitcrusher, the master bus's first effect. 17 bytes.
+struct __attribute__((packed)) CrusherWire {
+  uint8_t on;
+  float bits;    // 1..16
+  float rateHz;  // 1000..44100 (44100 = no reduction)
+  float drive;   // 0..1: 0..+24 dB
+  float mix;     // 0..1
+};
 // The clock shared by the arpeggiator and the step sequencer. 8 bytes.
 struct __attribute__((packed)) TempoWire {
   float bpm;    // 30..300
@@ -246,7 +255,9 @@ struct __attribute__((packed)) SettingsBody {
   TempoWire tempo;
   ArpWire arp;
   SequencerWire sequencer;
+  CrusherWire crusher;
 };
+
 
 struct __attribute__((packed)) AckBody {
   uint8_t command;

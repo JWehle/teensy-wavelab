@@ -1,5 +1,5 @@
-"""The Effects tab: master volume, output safety (limiter, DC blocker), chorus,
-delay, and reverb, with live level meters.
+"""The Effects tab: master volume, output safety (limiter, DC blocker), a
+bitcrusher, chorus, delay, and reverb, with live level meters.
 
 Values follow the firmware (src/master_bus.h). Every effect runs in the same
 audio update as the voices, so none of them delays the note itself: delay and
@@ -25,7 +25,11 @@ DEFAULT_MASTER = dict(volume=1.0, dc_block=False, limiter=True, ceiling_db=0.0,
                       delay_mix=0.3, delay_ping_pong=True, reverb_on=False, reverb_size=0.6,
                       reverb_damping=0.5, reverb_mix=0.25)
 
+DEFAULT_CRUSHER = dict(on=False, bits=8.0, rate_hz=11025.0, drive=0.0, mix=1.0)
+
 MIN_DELAY_MS, MAX_DELAY_MS, MAX_PING_PONG_MS = 10.0, 1000.0, 500.0
+MIN_CRUSH_HZ, MAX_CRUSH_HZ = 1000.0, 44100.0
+MAX_DRIVE_DB = 24.0
 MIN_RATE_HZ, MAX_RATE_HZ = 0.05, 5.0
 MAX_FEEDBACK = 0.95
 METER_LOW_DB, METER_HIGH_DB = -48.0, 12.0
@@ -80,6 +84,7 @@ def _toggle(text: str, tooltip: str) -> QCheckBox:
 
 class EffectsPanel(QWidget):
     changed = pyqtSignal()
+    crusherChanged = pyqtSignal()
     panic = pyqtSignal()
 
     def __init__(self):
@@ -123,6 +128,33 @@ class EffectsPanel(QWidget):
 
         effects = QHBoxLayout()
         layout.addLayout(effects)
+
+        # ----- bitcrusher -----
+        crusher = QGroupBox("Bitcrusher")
+        grid = QGridLayout(crusher)
+        self.crush_on = _toggle("On", "Digital distortion and lo-fi 8-bit sound. It comes "
+                                "first, so chorus, delay, and reverb repeat the crushed "
+                                "sound. It works sample by sample: no added delay.")
+        grid.addWidget(self.crush_on, 0, 0)
+        self.crush_bits = MappedSlider(
+            grid, 1, "Bits", lambda x: round(16 - 15 * x, 2), lambda v: (16 - v) / 15,
+            lambda v: f"{v:.1f} bit", "Fewer bits round each sample to fewer levels: "
+            "8 is gritty, 4 and below is harsh and buzzy. Quiet sounds crush most.")
+        self.crush_rate = MappedSlider(
+            grid, 2, "Rate",
+            lambda x: round(MAX_CRUSH_HZ * (MIN_CRUSH_HZ / MAX_CRUSH_HZ) ** x),
+            lambda v: math.log(MAX_CRUSH_HZ / v) / math.log(MAX_CRUSH_HZ / MIN_CRUSH_HZ),
+            lambda v: f"{v / 1000:.1f} kHz",
+            "Holds each sample to a lower rate, for metallic, aliased overtones like old "
+            "consoles and samplers. 44.1 kHz leaves the rate alone. A lower rate holds a "
+            "note's start back by up to one held sample (1 ms at 1 kHz).")
+        self.crush_drive = MappedSlider(
+            grid, 3, "Drive", lambda x: x, lambda v: v,
+            lambda v: f"+{v * MAX_DRIVE_DB:.1f} dB", "Boosts the sound before crushing; "
+            "anything over full scale clips hard, for digital distortion.")
+        self.crush_mix = level_slider(grid, 4, "Mix", "0 % is the clean sound, 100 % only "
+                                      "the crushed one.")
+        effects.addWidget(crusher, 1)
 
         # ----- chorus -----
         chorus = QGroupBox("Chorus")
@@ -195,7 +227,17 @@ class EffectsPanel(QWidget):
             slider.slider.valueChanged.connect(self.changed)
         for box in self._toggles.values():
             box.toggled.connect(self._toggled)
+        self._crush_sliders = {"bits": self.crush_bits, "rate_hz": self.crush_rate,
+                               "drive": self.crush_drive, "mix": self.crush_mix}
+        for slider in self._crush_sliders.values():
+            slider.slider.valueChanged.connect(self.crusherChanged)
+        self.crush_on.toggled.connect(self._crush_toggled)
         self.apply(DEFAULT_MASTER)
+        self.apply_crusher(DEFAULT_CRUSHER)
+
+    def _crush_toggled(self) -> None:
+        self._enable()
+        self.crusherChanged.emit()
 
     def _toggled(self) -> None:
         self._enable()
@@ -212,6 +254,9 @@ class EffectsPanel(QWidget):
             for slider in sliders:
                 slider.set_enabled(on.isChecked())
         self.ping_pong.setEnabled(self.delay_on.isChecked())
+        for slider in self._crush_sliders.values():
+
+            slider.set_enabled(self.crush_on.isChecked())
 
     def values(self) -> Dict:
         v = {key: float(slider.value()) for key, slider in self._sliders.items()}
@@ -230,7 +275,23 @@ class EffectsPanel(QWidget):
             box.blockSignals(False)
         self._enable()
 
+    def crusher_values(self) -> Dict:
+        v = {key: float(slider.value()) for key, slider in self._crush_sliders.items()}
+        v["rate_hz"] = min(max(v["rate_hz"], MIN_CRUSH_HZ), MAX_CRUSH_HZ)
+        v["on"] = self.crush_on.isChecked()
+        return v
+
+    def apply_crusher(self, crusher: Dict) -> None:
+        """Shows the board's crusher settings without sending them back."""
+        for key, slider in self._crush_sliders.items():
+            slider.set_value(crusher[key])
+        self.crush_on.blockSignals(True)
+        self.crush_on.setChecked(bool(crusher["on"]))
+        self.crush_on.blockSignals(False)
+        self._enable()
+
     def telemetry(self, t: Dict) -> None:
+
         self.bus_meter.set_level(t["bus_peak"])
         self.output_meter.set_level(t["output_peak"])
         if self.limiter.isChecked():

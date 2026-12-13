@@ -1661,6 +1661,9 @@ class MainWindow(QMainWindow):
         self._master_sender = ThrottledSender(
             lambda: self.send(Cmd.SET_MASTER, **self.effects.values()))
         self.effects.changed.connect(self._master_sender.trigger)
+        self._crusher_sender = ThrottledSender(
+            lambda: self.send(Cmd.SET_CRUSHER, **self.effects.crusher_values()))
+        self.effects.crusherChanged.connect(self._crusher_sender.trigger)
         self.effects.panic.connect(lambda: self.send(Cmd.STOP_AUDIO))
         self.sequencer = SequencerPanel()
         self._tempo_sender = ThrottledSender(
@@ -1866,6 +1869,9 @@ class MainWindow(QMainWindow):
             self.synth.apply_settings(e.fields)
             if not self._master_sender.busy():  # a reply to an older value: see ThrottledSender
                 self.effects.apply(e["master"])
+            if not self._crusher_sender.busy():
+                self.effects.apply_crusher(e["crusher"])
+
             if not self._tempo_sender.busy():
                 self.sequencer.apply_tempo(e["tempo"])
             if not self._arp_sender.busy():

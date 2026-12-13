@@ -20,7 +20,7 @@ protocol.
 | `src/protocol.*` | Binary USB protocol: COBS framing and packet structs |
 | `src/audio_system.*` | Every Teensy Audio Library object and connection |
 | `src/synth.*` | 8-voice synth: voice allocation, carrier/FM/AM modulation, velocity, pitch bend, mod wheel, sustain, filter, envelopes |
-| `src/master_bus.*` | Master bus: float mix of the voices, volume, DC blocker, chorus, delay, reverb, limiter |
+| `src/master_bus.*` | Master bus: float mix of the voices, volume, DC blocker, bitcrusher, chorus, delay, reverb, limiter |
 | `src/recorder.*` | Microphone recording to the SD card, playback, listing, download |
 | `src/sequencer.*` | Arpeggiator and 16-step sequencer; every keyboard note passes through it |
 | `src/midi_input.*` | DIN MIDI parser on Serial1: notes, pitch bend, controllers, channel filter |
@@ -248,10 +248,17 @@ the MIDI timing probe (Diagnostics tab) to check.
   2 %. *Off* (the default) bypasses the filter entirely.
 - **Effects tab**: synth volume; a limiter (on by default, ceiling 0 dBFS)
   that keeps chords from clipping without look-ahead, so it adds no delay; a
-  DC blocker; chorus, delay (up to 1 s, or 500 ms ping-pong), and a stereo
-  reverb; meters before and after the limiter. None of the effects delays the
-  note itself: delay and reverb only add sound after it. *Stop all sound*
-  also cuts their tails.
+  DC blocker; a bitcrusher; chorus, delay (up to 1 s, or 500 ms ping-pong),
+  and a stereo reverb; meters before and after the limiter. None of the
+  effects delays the note itself: delay and reverb only add sound after it.
+  *Stop all sound* also cuts their tails.
+- **Bitcrusher** (Effects tab): digital distortion and an 8-bit sound.
+  *Bits* (16 down to 1) rounds each sample to fewer levels: around 8 is
+  gritty, 4 and below harsh and buzzy. *Rate* (44.1 kHz down to 1 kHz) holds
+  each sample longer, for the metallic overtones of old consoles and
+  samplers. *Drive* boosts the sound into hard clipping first; *Mix* blends
+  in the clean sound. It comes before chorus, delay, and reverb, so their
+  echoes are crushed too, and it costs about 3 Âµs of each audio update.
 - **Arpeggiator** (Sequencer tab): held keys play one at a time, up, down,
   up-down, random, or in the order played, over 1–4 octaves, at a note
   length from 1/4 to 1/32 (with triplets). The first note sounds the moment
@@ -271,11 +278,11 @@ the MIDI timing probe (Diagnostics tab) to check.
   own patch. Files are named `syn_…`.
 - **Presets**: type a name in the Synth tab's Preset box and press Save; pick
   one from the list to load it. They are files in `/presets` on the SD card
-  (`.tsp`), and include the modulation table, envelope, filter, effects, bend range,
+  (`.tsp`), and include the modulation table, envelope, filter, effects and crusher, bend range,
   MIDI channel, tempo, arpeggiator, sequencer pattern, and the names of the recordings the columns use. Loading a
   preset reloads those recordings; if one has been deleted, its column plays a
   sine instead. Older presets still load; settings they predate (decay and
-  sustain, the filter, the effects) take their defaults.
+  sustain, the filter, the effects, the crusher) take their defaults.
 - The current settings save themselves to the card (`/presets/.last.tsp`) 2 s
   after you stop changing them, and load again at power-up, so a reset or
   unplugging doesn't lose your sound. The save holds up MIDI handling for
@@ -309,7 +316,8 @@ connects automatically when it finds one Teensy.
 | Tab | What it does |
 | --- | --- |
 | Synth | Presets (save, load, delete on the SD card); Carrier/FM/AM modulation table with a live output preview; volume envelope, filter, and filter envelope controls with a plot of both envelopes and the filter's response for the last key played; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; on-screen pitch bend and mod wheels and a sustain pedal button (or hold the space bar), which also follow the MIDI keyboard's; bend range and MIDI channel; a live MIDI monitor |
-| Effects | Synth volume, limiter and ceiling, DC blocker, chorus, delay, and reverb, with meters before and after the limiter and a *Stop all sound* button |
+| Effects | Synth volume, limiter and ceiling, DC blocker, bitcrusher, chorus, delay, and reverb, with meters before and after the limiter and a *Stop all sound* button |
+
 | Sequencer | Tempo (with tap tempo) and swing; the arpeggiator; the 16-step sequencer with play/stop, length, rate, gate, and key transpose, and a grid of steps (on/off, note, velocity) that lights the step playing |
 | Recorder | Record the microphone or the synth's own output (resampling) to the SD card for a set length or until Stop; list of recordings on the card (play on the board, download and plot, save WAV to the PC, delete); mic peak/RMS meters; waveform and spectrum plots |
 | Latency | Live key-to-ears delay estimate, plus the audio update deadline (worst recent update time, late updates), with a stage-by-stage breakdown (the firmware part measured on every note), a per-note history plot, and a speaker-distance setting; the total also shows in the status bar on every tab |

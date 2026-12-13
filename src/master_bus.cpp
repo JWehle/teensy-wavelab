@@ -266,6 +266,23 @@ void AudioMasterBus::configure(const MasterSettings &s) {
   AudioInterrupts();
 }
 
+void AudioMasterBus::configureCrusher(const CrusherSettings &c) {
+  const float levels = powf(2.0f, constrain(c.bits, 1.0f, 16.0f) - 1.0f);
+  const float step = constrain(c.rateHz / SAMPLE_RATE, 0.0f, 1.0f);
+  const float drive = powf(10.0f, constrain(c.drive, 0.0f, 1.0f) * 24.0f / 20.0f);
+  AudioNoInterrupts();
+  if (c.on && !crushOn_) {
+    crushPhase_ = 1.0f;  // take the very next sample: nothing is delayed
+    crushHeld_ = 0.0f;
+  }
+  crushLevels_ = levels;
+  crushStep_ = step;
+  crushDrive_ = drive;
+  crushMix_ = constrain(c.mix, 0.0f, 1.0f);
+  crushOn_ = c.on;
+  AudioInterrupts();
+}
+
 AudioMasterBus::Meter AudioMasterBus::takeMeter() {
   AudioNoInterrupts();
   const Meter meter = {busPeak_, outputPeak_, -20.0f * log10f(max(minGain_, 1.0e-6f))};
@@ -299,6 +316,32 @@ void AudioMasterBus::processChorus(float *left, float *right) {
   lfoSin_ = s * norm;
   lfoCos_ = c * norm;
   chorusWrite_ = write;
+}
+
+// Sample-and-hold at the reduced rate, then rounding to fewer levels.
+// Rounding to the nearest level (0 is one) keeps silence silent at any depth.
+// Holding takes a new sample when a phase passes 1, so fractional rates
+// change the sound smoothly rather than in steps of whole samples.
+void AudioMasterBus::processCrusher(float *mono) {
+  const float levels = crushLevels_;
+  const float toLevel = 1.0f / levels;
+  const float step = crushStep_;
+  const float drive = crushDrive_;
+  const float mix = crushMix_;
+  float phase = crushPhase_;
+  float held = crushHeld_;
+  for (int n = 0; n < BLOCK; ++n) {
+    const float dry = mono[n];
+    phase += step;
+    if (phase >= 1.0f) {
+      phase -= 1.0f;
+      const float driven = constrain(dry * drive, -1.0f, 1.0f);
+      held = roundf(driven * levels) * toLevel;
+    }
+    mono[n] = dry + mix * (held - dry);
+  }
+  crushPhase_ = phase;
+  crushHeld_ = held;
 }
 
 void AudioMasterBus::processDelay(float *left, float *right) {
@@ -396,6 +439,9 @@ void AudioMasterBus::update() {
       }
       dcIn_ = in;
       dcOut_ = out;
+    }
+    if (crushOn_) {
+      processCrusher(left);  // no buffer: unaffected by clearEffects()
     }
     const bool effects = !paused_;
     if (effects && settings_.chorusOn) {

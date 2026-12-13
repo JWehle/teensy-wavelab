@@ -1,4 +1,4 @@
-# Teensy Synth Lab USB protocol (version 11)
+# Teensy Synth Lab USB protocol (version 12)
 
 The board and the host exchange binary packets over the Teensy's USB serial
 port. The baud rate is ignored. The definitions live in `src/protocol.h`
@@ -50,6 +50,7 @@ result, then the `Ack`.
 | 0x1C | SetArp | `Arp` (below) | The arpeggiator. Sends `Settings` |
 | 0x1D | SetSequencer | `Sequencer` (below) | The step sequencer's pattern. Sends `Settings` |
 | 0x1E | SequencerRun | `run:u8` | 1 starts the sequencer at step 1 at once; 0 stops it. Telemetry's `sequencer_step` shows it |
+| 0x1F | SetCrusher | `Crusher` (below) | The bitcrusher. `BadRequest` if any value is out of range. Sends `Settings` |
 | 0x20 | RecordStart | `duration_ms:u32 local_time:u32 source:u8` | Records to a new WAV on the SD card. `source` 0: the microphone (`rec_…`). 1: the synth's output after the master bus, mono (`syn_…`): recording starts at its first nonzero sample, so there is no leading silence, and the microphone timeout doesn't apply. `duration_ms` 0 records until `StopAudio` (max 12 h). `local_time` (host local time, seconds since 1970) sets the board clock, which names the file. Sends `RecordingStarted`, later `RecordingDone`. `NoCard` without a card |
 | 0x21 | PlayFile | `name:char[40]` | Plays a 16-bit 44.1 kHz mono or stereo WAV from `/recordings`, normalized if it has a peak chunk. Sends `PlaybackStarted`, later `PlaybackDone`. `NotFound`, or `BadRequest` for other formats |
 | 0x22 | DownloadFile | `name:char[40]` | Streams a WAV (any rate, downmixed to mono): `RecordingHeader`, the `RecordingChunk`s, then `RecordingEnd`. `Busy` while recording |
@@ -70,7 +71,7 @@ result, then the `Ack`.
 | Type | Name | Body |
 | --- | --- | --- |
 | 0x81 | Pong | `protocol_version:u32 uptime_ms:u32 power_sensor_found:u8 sample_rate:u32 sd_card_present:u8 voice_count:u8` |
-| 0x82 | Settings | `attack_ms:f32 release_ms:f32`, 3 × `ModSection` (carrier, FM, AM), 3 × `recording_name:char[40]` (loaded per column; empty = none), 3 × `recording_samples:u32`, `bend_range:u8 midi_channel:u8 decay_ms:f32 sustain:f32`, `Filter`, `Master`, `Tempo`, `Arp`, `Sequencer`: 385 bytes. Fields are only ever added at the end (see Presets) |
+| 0x82 | Settings | `attack_ms:f32 release_ms:f32`, 3 × `ModSection` (carrier, FM, AM), 3 × `recording_name:char[40]` (loaded per column; empty = none), 3 × `recording_samples:u32`, `bend_range:u8 midi_channel:u8 decay_ms:f32 sustain:f32`, `Filter`, `Master`, `Tempo`, `Arp`, `Sequencer`, `Crusher`: 402 bytes. Fields are only ever added at the end (see Presets) |
 | 0x83 | Ack | `command:u8 status:u8`. Status: 0 ok, 1 busy, 2 (retired), 3 bad request, 4 failed, 5 unknown command, 6 no SD card, 7 file not found |
 | 0x84 | Telemetry | `uptime_ms:u32 power_valid:u8 bus_volts:f32 current_ma:f32 audio_cpu:f32 audio_cpu_max:f32 audio_memory:u16 audio_memory_max:u16 audio_mode:u8 recorded_samples:u32 playback_position:u32 target_samples:u32 mic_peak:f32 mic_rms:f32 voices_sounding:u8 voices_held:u8 analog_peak:f32 pitch_bend:i16 mod_wheel:u8 sustain:u8 loop_max_us:u32 loop_avg_us:u16` (62 bytes). `audio_mode`: 0 idle, 1 recording, 2 playing, 3 test sound. `target_samples` is the recording length limit (0 = until stopped) or the playing file's length. `mic_peak` and `analog_peak` (A0 input) are the highest peaks since the previous packet; the voice fields are bitmasks (`voices_held` includes notes the sustain pedal holds). `pitch_bend` is −8192..8191, `mod_wheel` 0–127, `sustain` 1 while the pedal is down. `loop_max_us` is the longest pass of the firmware's main loop since the previous packet: how long a MIDI message can wait before it is handled; `loop_avg_us` is the average pass. Then `bus_peak:f32 output_peak:f32 limiter_db:f32 late_updates:u16 update_max_us:u16` (78 bytes in all): the synth's peak before and after the limiter (1 = full scale; `bus_peak` can exceed 1), the limiter's largest gain reduction, the audio updates that missed the DAC's deadline, and the longest time from an update's start to queuing its block (see Audio deadline below). Then `sequencer_step:u8 arp_note:u8 update_start_frame:u8` (81 bytes in all): the step playing (0–15, 0xFF when stopped), the arpeggiator's sounding note (0xFF when none), and the frame of the DAC's 32-frame half-buffer at which audio updates start (17; see Audio deadline) |
 | 0x85 | MidiMessage | `status:u8 data1:u8 data2:u8`: every channel message from the DIN input or `MidiInject`, on any channel (`data2` is 0 for 1-byte messages) |
@@ -100,13 +101,14 @@ The board only measures in the self-tests; the PASS/FAIL thresholds live in
 ## Presets
 
 A preset file is `magic:char[4]` = `TSLP`, `version:u16` = 1,
-`body_size:u16` = 385, the `Settings` event body, and `checksum:u32` (32-bit
-FNV-1a of everything before it): 397 bytes. Older files have shorter bodies:
+`body_size:u16` = 402, the `Settings` event body, and `checksum:u32` (32-bit
+FNV-1a of everything before it): 414 bytes. Older files have shorter bodies:
 214 bytes (version 8: no decay, sustain, filter, or master), 259 (version 9:
-no master), or 313 (version 10: no tempo, arpeggiator, or sequencer). A body of 214 bytes or more loads, and the fields it lacks take
+no master), 313 (version 10: no tempo, arpeggiator, or sequencer), or 385
+(version 11: no crusher). A body of 214 bytes or more loads, and the fields it lacks take
 their defaults (decay 100 ms, sustain 1, filter off, master volume 100 %,
-limiter on, effects off, 120 BPM, arpeggiator off, the default pattern).
-Loading one sets the envelope, filter, master, MIDI options, tempo,
+limiter on, effects and crusher off, 120 BPM, arpeggiator off, the default pattern).
+Loading one sets the envelope, filter, master, crusher, MIDI options, tempo,
 arpeggiator, and pattern, reloads each column's recording by name from `/recordings` (if
 a different one is loaded), then sets the columns; a column of the Recording
 type whose recording is gone becomes Sine. The stored `recording_samples`
@@ -158,8 +160,9 @@ which adds 0.7 ms of latency while it plays.
 ## Master (54 bytes)
 
 Shared by `SetMaster` and `Settings`. The bus sums the 8 voices in floating
-point and applies, in order: volume, DC blocker, chorus, delay, reverb,
-limiter. Sound from `PlayFile` and the test sounds doesn't pass through it.
+point and applies, in order: volume, DC blocker, the crusher (below), chorus,
+delay, reverb, limiter. Sound from `PlayFile` and the test sounds doesn't pass
+through it.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -181,6 +184,23 @@ limiter. Sound from `PlayFile` and the test sounds doesn't pass through it.
 Switching an effect on starts it from silence. `StopAudio` also cuts the
 delay and reverb tails. When nothing plays and the tails have died away, the
 bus stops computing.
+
+## Crusher (17 bytes)
+
+Shared by `SetCrusher` and `Settings`. The bitcrusher works one sample at a
+time, so it adds no delay; it comes before chorus, delay, and reverb, so their
+echoes repeat the crushed sound. Each sample is boosted by the drive, clipped
+at full scale, held to the reduced rate, rounded to the nearest of the fewer
+levels, and mixed with the clean sound.
+
+| Field | Type | Meaning |
+|---|---|---|
+| on | u8 | Off by default |
+| bits | f32 | 1â€“16 (default 8): steps of 2^âˆ’(bitsâˆ’1) of full scale. Fractional values sweep smoothly. 0 is a step, so silence stays silent |
+| rate_hz | f32 | 1000â€“44100 (default 11025): a new sample is taken at this rate and held in between; 44100 = no reduction. Fractional ratios give the occasional longer or shorter hold. A held sample can hold a note's start back by up to one hold (1 ms at 1 kHz) |
+| drive | f32 | 0â€“1: 0 to +24 dB before crushing (default 0) |
+| mix | f32 | 0â€“1: 0 the clean sound, 1 (default) only the crushed one |
+
 
 ## Tempo (8 bytes)
 

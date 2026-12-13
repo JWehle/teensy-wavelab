@@ -1,5 +1,6 @@
 // The synth's master bus: sums the 8 voices in floating point, then applies
-// volume, an optional DC blocker, chorus, delay, reverb, and a limiter.
+// volume, an optional DC blocker, a bitcrusher, chorus, delay, reverb, and a
+// limiter.
 //
 // Latency: each audio update must queue its block for the DAC within about
 // 0.27 ms of starting (see AudioLatencyProbe), or the output falls half a
@@ -39,6 +40,16 @@ struct MasterSettings {
   float reverbMix;      // 0..1: reverb level
 };
 
+// The bitcrusher, the bus's first effect (before chorus, delay, and reverb,
+// so their echoes are crushed too). It works one sample at a time: no delay.
+struct CrusherSettings {
+  bool on;
+  float bits;    // 1..16: the sample's resolution; fractional values sweep smoothly
+  float rateHz;  // 1000..44100: samples are held to this rate; 44100 = no reduction
+  float drive;   // 0..1: 0..+24 dB before crushing; the crushed sound clips at full scale
+  float mix;     // 0..1: 0 dry, 1 fully crushed
+};
+
 // Freeverb (8 parallel combs and 4 series all-passes per channel). Input 0:
 // the bus's reverb send. Outputs 0 and 1: the wet left and right, wired back
 // to the bus. Configured by the bus.
@@ -73,6 +84,7 @@ class AudioMasterBus : public AudioStream {
   // Call from loop(), never from audio code: switching an effect on clears
   // its buffer here, while the audio update isn't using it.
   void configure(const MasterSettings &settings);
+  void configureCrusher(const CrusherSettings &settings);
   // Silences chorus, delay, and reverb tails at once. Call from loop().
   void clearEffects();
 
@@ -89,6 +101,16 @@ class AudioMasterBus : public AudioStream {
  private:
   void processChorus(float *left, float *right);
   void processDelay(float *left, float *right);
+  void processCrusher(float *mono);
+
+  // Bitcrusher, computed by configureCrusher().
+  volatile bool crushOn_ = false;
+  float crushLevels_ = 32768.0f;  // quantizing steps per unit of full scale
+  float crushStep_ = 1.0f;        // the hold's phase advance per sample, 0..1
+  float crushDrive_ = 1.0f;
+  float crushMix_ = 1.0f;
+  float crushPhase_ = 1.0f;       // a new sample is taken when it reaches 1
+  float crushHeld_ = 0.0f;
 
   audio_block_t *inputQueue_[10];
   MasterSettings settings_ = {};

@@ -85,6 +85,7 @@ struct SynthSettings {
   uint8_t midiChannel;         // 0 = all channels (omni), 1..16
   FilterSettings filter;
   MasterSettings master;  // volume, output safety, effects
+  CrusherSettings crusher;
 };
 
 // Live MIDI controller state.
@@ -117,6 +118,7 @@ protocol::Status synthLoadRecording(Section section, const char *name);
 bool synthSetEnvelope(float attackMs, float decayMs, float sustain, float releaseMs);
 bool synthSetFilter(const FilterSettings &filter);
 bool synthSetMaster(const MasterSettings &master);
+bool synthSetCrusher(const CrusherSettings &crusher);
 const SynthSettings &synthSettings();
 // The settings as sent in a Settings event (and stored in preset files).
 void synthSettingsToWire(protocol::SettingsBody &body);
@@ -124,6 +126,8 @@ void synthSettingsToWire(protocol::SettingsBody &body);
 void synthDefaultsToWire(protocol::SettingsBody &body);
 FilterSettings synthFilterFromWire(const protocol::FilterWire &wire);
 MasterSettings synthMasterFromWire(const protocol::MasterWire &wire);
+CrusherSettings synthCrusherFromWire(const protocol::CrusherWire &wire);
+
 ModSection synthSectionFromWire(const protocol::ModSectionWire &wire);
 // Counts every settings change, so changes can be noticed and autosaved.
 uint32_t synthChangeCount();

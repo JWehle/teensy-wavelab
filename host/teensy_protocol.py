@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import serial
 from serial.tools import list_ports
 
-PROTOCOL_VERSION = 11
+PROTOCOL_VERSION = 12
 NAME_LENGTH = 40  # recording file and preset names, NUL-padded
 TEENSY_USB_VID = 0x16C0
 
@@ -90,6 +90,7 @@ class Cmd(IntEnum):
     SET_ARP = 0x1C
     SET_SEQUENCER = 0x1D
     SEQUENCER_RUN = 0x1E
+    SET_CRUSHER = 0x1F
     RECORD_START = 0x20
     PLAY_FILE = 0x21
     DOWNLOAD_FILE = 0x22
@@ -197,6 +198,11 @@ MASTER_FIELDS = ("volume", "dc_block", "limiter", "ceiling_db",
 MASTER_SIZE = struct.calcsize(MASTER_FORMAT)
 MASTER_FLAGS = ("dc_block", "limiter", "chorus_on", "delay_on", "delay_ping_pong", "reverb_on")
 
+# The bitcrusher (CrusherWire): bits 1..16, rate_hz 1000..44100, drive and mix 0..1.
+CRUSHER_FORMAT = "<Bffff"
+CRUSHER_FIELDS = ("on", "bits", "rate_hz", "drive", "mix")
+CRUSHER_SIZE = struct.calcsize(CRUSHER_FORMAT)
+
 
 # The clock shared by the arpeggiator and the sequencer (TempoWire).
 TEMPO_FORMAT = "<ff"
@@ -285,6 +291,7 @@ COMMAND_FORMATS: Dict[Cmd, Tuple[str, Tuple[str, ...]]] = {
     Cmd.SET_FILTER: (FILTER_FORMAT, FILTER_FIELDS),
     Cmd.SET_MASTER: (MASTER_FORMAT, MASTER_FIELDS),
     Cmd.SET_TEMPO: (TEMPO_FORMAT, TEMPO_FIELDS),
+    Cmd.SET_CRUSHER: (CRUSHER_FORMAT, CRUSHER_FIELDS),
     Cmd.SET_ARP: (ARP_FORMAT, ARP_FIELDS),
     Cmd.SEQUENCER_RUN: ("<B", ("run",)),
     Cmd.NOTE_ON: ("<BB", ("note", "velocity")),
@@ -412,7 +419,8 @@ def decode_event(packet: bytes) -> Optional[Event]:
         tempo_at = master_at + MASTER_SIZE
         arp_at = tempo_at + TEMPO_SIZE
         sequencer_at = arp_at + ARP_SIZE
-        if len(body) != sequencer_at + SEQUENCER_SIZE:
+        crusher_at = sequencer_at + SEQUENCER_SIZE
+        if len(body) != crusher_at + CRUSHER_SIZE:
             return None
         attack_ms, release_ms = struct.unpack_from("<ff", body)
         sections = [dict(zip(SECTION_FIELDS, struct.unpack_from(SECTION_FORMAT, body,
@@ -432,11 +440,14 @@ def decode_event(packet: bytes) -> Optional[Event]:
         tempo = dict(zip(TEMPO_FIELDS, struct.unpack_from(TEMPO_FORMAT, body, tempo_at)))
         arp = dict(zip(ARP_FIELDS, struct.unpack_from(ARP_FORMAT, body, arp_at)))
         sequencer = unpack_sequencer(body, sequencer_at)
+        crusher = dict(zip(CRUSHER_FIELDS, struct.unpack_from(CRUSHER_FORMAT, body, crusher_at)))
+        crusher["on"] = bool(crusher["on"])
         return Event(kind, {"attack_ms": attack_ms, "decay_ms": decay_ms, "sustain": sustain,
                             "release_ms": release_ms, "sections": sections,
                             "bend_range": bend_range, "midi_channel": midi_channel,
                             "filter": filter_, "master": master, "tempo": tempo,
-                            "arp": arp, "sequencer": sequencer})
+                            "arp": arp, "sequencer": sequencer, "crusher": crusher})
+
     if kind == Evt.RECORDING_CHUNK:
         (offset,) = struct.unpack_from("<I", body)
         return Event(kind, {"offset": offset}, body[4:])
