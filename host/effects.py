@@ -291,7 +291,6 @@ class EffectsPanel(QWidget):
         self._enable()
 
     def telemetry(self, t: Dict) -> None:
-
         self.bus_meter.set_level(t["bus_peak"])
         self.output_meter.set_level(t["output_peak"])
         if self.limiter.isChecked():

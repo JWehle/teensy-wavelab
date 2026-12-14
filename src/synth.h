@@ -127,7 +127,6 @@ void synthDefaultsToWire(protocol::SettingsBody &body);
 FilterSettings synthFilterFromWire(const protocol::FilterWire &wire);
 MasterSettings synthMasterFromWire(const protocol::MasterWire &wire);
 CrusherSettings synthCrusherFromWire(const protocol::CrusherWire &wire);
-
 ModSection synthSectionFromWire(const protocol::ModSectionWire &wire);
 // Counts every settings change, so changes can be noticed and autosaved.
 uint32_t synthChangeCount();

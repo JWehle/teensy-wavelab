@@ -54,6 +54,25 @@ void playAllNotesOff();
 void sequencerService();
 
 void sequencerRun(bool run);
+
+// Recording keys into the pattern. While recording, keys play straight to the
+// synth (not through the arpeggiator or key transpose) and are written:
+//   - Sequencer stopped (step recording): each key fills the next step, from
+//     step 1; the pattern's length is the steps recorded so far. Rest leaves
+//     a step silent, Back takes the last step off. 16 steps end it.
+//   - Sequencer running (live recording): each key goes into the nearest
+//     step. Rest silences the nearest step. Stopping the sequencer ends it.
+enum class RecordAction : uint8_t { Stop = 0, Start = 1, Rest = 2, Back = 3 };
+// False if the action doesn't apply now (Rest or Back while not recording,
+// Back while running).
+bool sequencerRecord(RecordAction action);
+// 0 off, 1 step recording, 2 live recording.
+uint8_t sequencerRecordState();
+// Step recording: the step the next key fills, 0..16.
+uint8_t sequencerRecordCursor();
+// True once after each recorded change to the pattern.
+bool sequencerTakeRecorded();
+
 // The step playing, 0..15, or 0xFF when stopped.
 uint8_t sequencerStep();
 // The arpeggiator's sounding note, or 0xFF.

@@ -258,7 +258,7 @@ the MIDI timing probe (Diagnostics tab) to check.
   each sample longer, for the metallic overtones of old consoles and
   samplers. *Drive* boosts the sound into hard clipping first; *Mix* blends
   in the clean sound. It comes before chorus, delay, and reverb, so their
-  echoes are crushed too, and it costs about 3 Âµs of each audio update.
+  echoes are crushed too, and it costs about 3 µs of each audio update.
 - **Arpeggiator** (Sequencer tab): held keys play one at a time, up, down,
   up-down, random, or in the order played, over 1–4 octaves, at a note
   length from 1/4 to 1/32 (with triplets). The first note sounds the moment
@@ -271,6 +271,14 @@ the MIDI timing probe (Diagnostics tab) to check.
   Both run on the board's clock, so USB and the PC add no jitter: measured
   steps land within one audio block (1.45 ms) of the beat, with no drift.
   *Stop all sound* and All notes off also stop them.
+- **Recording a pattern** (Sequencer tab, *Record*): with the sequencer
+  stopped, each key you press fills the next step, from step 1, and the
+  pattern becomes the steps you record; *Rest* leaves a step silent and
+  *Back* takes the last one off. Press *Play* while recording, or start
+  recording while it plays, to record live: keys go into the nearest step as
+  the pattern loops, and a key played just before a step isn't played twice.
+  Keys sound as usual while you record, with no added delay, and work from
+  the DIN keyboard as well as the GUI.
 - **Resampling**: on the Recorder tab, choose *Synth output* and record what
   you play, after the effects and limiter. Recording starts at the first
   sound, with no silence before it, so a 1 s recording of one note loads
@@ -317,8 +325,7 @@ connects automatically when it finds one Teensy.
 | --- | --- |
 | Synth | Presets (save, load, delete on the SD card); Carrier/FM/AM modulation table with a live output preview; volume envelope, filter, and filter envelope controls with a plot of both envelopes and the filter's response for the last key played; test sounds (tone, chord, left, right, sweep); voice activity lights; an on-screen piano (click, drag, or type `A W S E D F T G Y H U J K O L P ;`) that also highlights keys played on the MIDI keyboard; on-screen pitch bend and mod wheels and a sustain pedal button (or hold the space bar), which also follow the MIDI keyboard's; bend range and MIDI channel; a live MIDI monitor |
 | Effects | Synth volume, limiter and ceiling, DC blocker, bitcrusher, chorus, delay, and reverb, with meters before and after the limiter and a *Stop all sound* button |
-
-| Sequencer | Tempo (with tap tempo) and swing; the arpeggiator; the 16-step sequencer with play/stop, length, rate, gate, and key transpose, and a grid of steps (on/off, note, velocity) that lights the step playing |
+| Sequencer | Tempo (with tap tempo) and swing; the arpeggiator; the 16-step sequencer with play/stop, record (with rest and back), length, rate, gate, and key transpose, and a grid of steps (on/off, note, velocity) that lights the step playing |
 | Recorder | Record the microphone or the synth's own output (resampling) to the SD card for a set length or until Stop; list of recordings on the card (play on the board, download and plot, save WAV to the PC, delete); mic peak/RMS meters; waveform and spectrum plots |
 | Latency | Live key-to-ears delay estimate, plus the audio update deadline (worst recent update time, late updates), with a stage-by-stage breakdown (the firmware part measured on every note), a per-note history plot, and a speaker-distance setting; the total also shows in the status bar on every tab |
 | Power | Live INA226 bus voltage, current, and power; 30 s history plots; CSV export |

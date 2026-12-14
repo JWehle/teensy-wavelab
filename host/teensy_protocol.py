@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import serial
 from serial.tools import list_ports
 
-PROTOCOL_VERSION = 12
+PROTOCOL_VERSION = 13
 NAME_LENGTH = 40  # recording file and preset names, NUL-padded
 TEENSY_USB_VID = 0x16C0
 
@@ -97,6 +97,7 @@ class Cmd(IntEnum):
     STOP_AUDIO = 0x23
     LIST_RECORDINGS = 0x24
     DELETE_RECORDING = 0x25
+    SEQUENCER_RECORD = 0x26
     DAC_TEST = 0x30
     LOOPBACK_TEST = 0x31
     MIDI_PROBE = 0x33
@@ -210,6 +211,14 @@ TEMPO_FIELDS = ("bpm", "swing")
 TEMPO_SIZE = struct.calcsize(TEMPO_FORMAT)
 
 
+class RecordAction(IntEnum):
+    """SequencerRecord actions."""
+    STOP = 0
+    START = 1
+    REST = 2
+    BACK = 3
+
+
 class ArpMode(IntEnum):
     UP = 0
     DOWN = 1
@@ -304,6 +313,7 @@ COMMAND_FORMATS: Dict[Cmd, Tuple[str, Tuple[str, ...]]] = {
     Cmd.PLAY_FILE: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.DOWNLOAD_FILE: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.DELETE_RECORDING: (f"<{NAME_LENGTH}s", ("name",)),
+    Cmd.SEQUENCER_RECORD: ("<B", ("action",)),
     Cmd.SAVE_PRESET: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.LOAD_PRESET: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.DELETE_PRESET: (f"<{NAME_LENGTH}s", ("name",)),
@@ -316,14 +326,15 @@ EVENT_FORMATS: Dict[Evt, Tuple[str, Tuple[str, ...]]] = {
     Evt.PONG: ("<IIBIBB", ("protocol_version", "uptime_ms", "power_sensor_found",
                            "sample_rate", "sd_card_present", "voice_count")),
     Evt.ACK: ("<BB", ("command", "status")),
-    Evt.TELEMETRY: ("<IBffffHHBIIIffBBfhBBIHfffHHBBB", (
+    Evt.TELEMETRY: ("<IBffffHHBIIIffBBfhBBIHfffHHBBBBB", (
         "uptime_ms", "power_valid", "bus_volts", "current_ma", "audio_cpu",
         "audio_cpu_max", "audio_memory", "audio_memory_max", "audio_mode",
         "recorded_samples", "playback_position", "target_samples",
         "mic_peak", "mic_rms", "voices_sounding", "voices_held", "analog_peak",
         "pitch_bend", "mod_wheel", "sustain", "loop_max_us", "loop_avg_us",
         "bus_peak", "output_peak", "limiter_db", "late_updates", "update_max_us",
-        "sequencer_step", "arp_note", "update_start_frame")),
+        "sequencer_step", "arp_note", "update_start_frame", "sequencer_record",
+        "record_cursor")),
     Evt.MIDI_MESSAGE: ("<BBB", ("status", "data1", "data2")),
     Evt.RECORDING_DONE: (f"<BIHfhhI{NAME_LENGTH}s", (
         "result", "samples", "peak", "rms", "minimum", "maximum", "dropped_blocks", "name")),
@@ -447,7 +458,6 @@ def decode_event(packet: bytes) -> Optional[Event]:
                             "bend_range": bend_range, "midi_channel": midi_channel,
                             "filter": filter_, "master": master, "tempo": tempo,
                             "arp": arp, "sequencer": sequencer, "crusher": crusher})
-
     if kind == Evt.RECORDING_CHUNK:
         (offset,) = struct.unpack_from("<I", body)
         return Event(kind, {"offset": offset}, body[4:])

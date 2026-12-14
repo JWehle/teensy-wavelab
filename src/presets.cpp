@@ -116,7 +116,6 @@ Status applyPreset(const protocol::SettingsBody &body) {
   ok = synthSetFilter(synthFilterFromWire(body.filter)) && ok;
   ok = synthSetMaster(synthMasterFromWire(body.master)) && ok;
   ok = synthSetCrusher(synthCrusherFromWire(body.crusher)) && ok;
-
   ok = synthSetMidiOptions(body.bendRangeSemitones, body.midiChannel) && ok;
   ok = sequencerSetTempo(tempoFromWire(body.tempo)) && ok;
   ok = sequencerSetArp(arpFromWire(body.arp)) && ok;

@@ -1675,6 +1675,8 @@ class MainWindow(QMainWindow):
         self.sequencer.arpChanged.connect(self._arp_sender.trigger)
         self.sequencer.patternChanged.connect(self._pattern_sender.trigger)
         self.sequencer.runRequested.connect(lambda run: self.send(Cmd.SEQUENCER_RUN, run=int(run)))
+        self.sequencer.recordRequested.connect(
+            lambda action: self.send(Cmd.SEQUENCER_RECORD, action=action))
         self.recorder = RecorderTab(self)
         self.power = PowerTab(self)
         self.latency_status = QLabel("")
@@ -1871,7 +1873,6 @@ class MainWindow(QMainWindow):
                 self.effects.apply(e["master"])
             if not self._crusher_sender.busy():
                 self.effects.apply_crusher(e["crusher"])
-
             if not self._tempo_sender.busy():
                 self.sequencer.apply_tempo(e["tempo"])
             if not self._arp_sender.busy():

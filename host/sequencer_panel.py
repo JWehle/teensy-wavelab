@@ -88,6 +88,7 @@ class SequencerPanel(QWidget):
     arpChanged = pyqtSignal()
     patternChanged = pyqtSignal()
     runRequested = pyqtSignal(bool)
+    recordRequested = pyqtSignal(int)  # a RecordAction
 
     def __init__(self):
         super().__init__()
@@ -166,6 +167,28 @@ class SequencerPanel(QWidget):
         self.seq_division = _division_box("Note length of each step.")
         grid.addWidget(self.seq_division, 2, 1, 1, 2)
         self.seq_gate = _gate_slider(grid, 3)
+        self.record = QPushButton("● Record")
+        self.record.setCheckable(True)
+        self.record.setToolTip(
+            "Record keys into the pattern; they still sound as you play.\n"
+            "Stopped: each key fills the next step, starting from step 1, and the pattern "
+            "becomes the steps you record.\n"
+            "Playing: keys go into the nearest step as the pattern loops.")
+        self.record.clicked.connect(self._record_clicked)
+        grid.addWidget(self.record, 4, 0)
+        self.rest = QPushButton("Rest")
+        self.rest.setToolTip("Stopped: leave the next step silent. Playing: silence the "
+                             "step playing now.")
+        self.rest.clicked.connect(lambda: self.recordRequested.emit(2))
+        grid.addWidget(self.rest, 4, 1)
+        self.back = QPushButton("Back")
+        self.back.setToolTip("Stopped: take the last recorded step off.")
+        self.back.clicked.connect(lambda: self.recordRequested.emit(3))
+        grid.addWidget(self.back, 4, 2)
+        self.record_status = QLabel("")
+        self.record_status.setStyleSheet("color: #ff6b6b")
+        self.record_status.setWordWrap(True)
+        grid.addWidget(self.record_status, 5, 0, 1, 3)
         top.addWidget(seq, 1)
 
         # ----- steps -----
@@ -207,6 +230,9 @@ class SequencerPanel(QWidget):
         layout.addStretch()
 
         self._playing = -1
+        self._recording = 0  # 0 off, 1 step recording, 2 live
+        self._cursor = -1    # step recording: the step the next key fills
+        self._show_recording()
         self.bpm.valueChanged.connect(self.tempoChanged)
         self.swing.slider.valueChanged.connect(self.tempoChanged)
         for box in (self.arp_on, self.latch):
@@ -279,6 +305,12 @@ class SequencerPanel(QWidget):
         self.play.setText("■ Stop" if running else "▶ Play")
         note = t["arp_note"]
         self.arp_note.setText(note_name(note) if note != 0xFF else "")
+        recording = t["sequencer_record"]
+        cursor = t["record_cursor"] if recording == 1 else -1
+        if (recording, cursor) != (self._recording, self._cursor):
+            self._recording, self._cursor = recording, cursor
+            self._show_recording()
+            self._restyle()
 
     # ----- internals -----
 
@@ -288,6 +320,8 @@ class SequencerPanel(QWidget):
             active = i < length
             if i == self._playing:
                 style = "background: #ffcc4d; color: black; font-weight: bold"
+            elif i == self._cursor:
+                style = "border: 2px solid #ff6b6b; font-weight: bold"
             elif button.isChecked() and active:
                 style = "background: #3d7be0; color: white"
             else:
@@ -297,6 +331,24 @@ class SequencerPanel(QWidget):
                 widget.setEnabled(active)
             self.step_note[i].setEnabled(active and button.isChecked())
             self.step_velocity[i].setEnabled(active and button.isChecked())
+
+    def _show_recording(self) -> None:
+        recording = self._recording
+        _set_quietly(self.record, "setChecked", recording != 0)
+        self.record.setStyleSheet("background: #d64545; color: white; font-weight: bold"
+                                  if recording else "")
+        self.rest.setEnabled(recording != 0)
+        self.back.setEnabled(recording == 1 and self._cursor > 0)
+        if recording == 1:
+            self.record_status.setText(f"Step {self._cursor + 1}: play a note, or Rest."
+                                       if self._cursor < STEPS else "Pattern full.")
+        elif recording == 2:
+            self.record_status.setText("Recording live: play along.")
+        else:
+            self.record_status.setText("")
+
+    def _record_clicked(self, checked: bool) -> None:
+        self.recordRequested.emit(1 if checked else 0)
 
     def _step_toggled(self) -> None:
         self._restyle()

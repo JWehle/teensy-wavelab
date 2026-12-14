@@ -198,6 +198,21 @@ class Tester:
         self.command(Cmd.SEQUENCER_RUN, run=0)
         self.command(Cmd.SET_TEMPO, bpm=120.0, swing=0.0)
         self.arp()
+        self.command(Cmd.SEQUENCER_RECORD, action=tp.RecordAction.STOP)
+
+    def record_action(self, action: tp.RecordAction) -> List[tp.Event]:
+        return self.command(Cmd.SEQUENCER_RECORD, wait=0.15, action=action)
+
+    def key(self, note: int, velocity: int = 100, hold: float = 0.03) -> None:
+        self.link.send(Cmd.NOTE_ON, note=note, velocity=velocity)
+        time.sleep(hold)
+        self.link.send(Cmd.NOTE_OFF, note=note)
+        time.sleep(0.02)
+
+    def current_pattern(self) -> Optional[Dict]:
+        events = self.command(Cmd.GET_SETTINGS)
+        settings = next((e for e in events if e.type == Evt.SETTINGS), None)
+        return settings["sequencer"] if settings else None
 
     def quiet(self) -> None:
         self.link.send(Cmd.STOP_AUDIO)
@@ -727,6 +742,54 @@ class Tester:
                    and samples[-1]["arp_note"] == 0xFF and samples[-1]["voices_held"] == 0)
         self.default_patch()
 
+        # Step recording.
+        self.check("Rest and Back rejected when not recording",
+                   self.status(self.record_action(tp.RecordAction.REST), Cmd.SEQUENCER_RECORD)
+                   == Status.BAD_REQUEST and
+                   self.status(self.record_action(tp.RecordAction.BACK), Cmd.SEQUENCER_RECORD)
+                   == Status.BAD_REQUEST)
+        self.pattern([50] * 16)
+        self.arp(enabled=1)  # recording bypasses it: keys go into the pattern as played
+        self.record_action(tp.RecordAction.START)
+        self.key(60, 90)
+        self.key(62, 100)
+        self.record_action(tp.RecordAction.REST)
+        self.key(64, 110)
+        self.key(67, 120)
+        self.record_action(tp.RecordAction.BACK)
+        self.key(65, 80)
+        t = self.telemetry()
+        p = self.current_pattern()
+        steps = [(s["on"], s["note"], s["velocity"]) for s in p["steps"][:5]] if p else []
+        self.check("step recording: keys, Rest and Back fill the steps in order",
+                   p is not None and p["length"] == 5 and
+                   [(on, n) for on, n, _ in steps] == [(1, 60), (1, 62), (0, 62), (1, 64), (1, 65)]
+                   and [v for on, _, v in steps if on] == [90, 100, 110, 80],
+                   f"length {p and p['length']}, {steps}")
+        self.check("step recording shows its state and next step",
+                   t.get("sequencer_record") == 1 and t.get("record_cursor") == 5,
+                   f"state {t.get('sequencer_record')}, cursor {t.get('record_cursor')}")
+        self.check("recording keys sound directly, not through the arpeggiator",
+                   t.get("arp_note") == 0xFF)
+        latencies = self.note_latencies(11)  # steps 6-16
+        self.check("keys still sound at once while recording (max under 2.5 ms)",
+                   bool(latencies) and latencies[-1] < 2.5,
+                   f"max {latencies[-1]:.2f} ms" if latencies else "none")
+        t = self.telemetry()
+        p = self.current_pattern()
+        self.check("16 steps fill the pattern and end the recording",
+                   t.get("sequencer_record") == 0 and p is not None and p["length"] == 16,
+                   f"state {t.get('sequencer_record')}, length {p and p['length']}")
+        self.record_action(tp.RecordAction.START)
+        self.command(Cmd.SEQUENCER_RUN, run=1)
+        t1 = self.telemetry()
+        self.command(Cmd.SEQUENCER_RUN, run=0)
+        t2 = self.telemetry()
+        self.check("Play turns step recording live; Stop ends it",
+                   t1.get("sequencer_record") == 2 and t2.get("sequencer_record") == 0,
+                   f"{t1.get('sequencer_record')}, then {t2.get('sequencer_record')}")
+        self.default_patch()
+
     def sequencer_timing(self) -> None:
         print("Sequencer timing (from recordings of the synth)")
         self.quiet()
@@ -794,6 +857,29 @@ class Tester:
             self.check("keys transpose the running pattern",
                        len(played) >= 8 and played[:3] == [60] * 3 and played[-3:] == [67] * 3,
                        str(played))
+
+            # Live recording into an empty 4-step bar (500 ms at 120 BPM).
+            self.pattern([60] * 4, key_transpose=1,  # recording takes the keys over
+                         steps=[{"on": 0, "note": 60, "velocity": 100}] * 16)
+            self.command(Cmd.SEQUENCER_RUN, run=1)
+            time.sleep(0.3)
+            self.record_action(tp.RecordAction.START)
+            samples = self.resample(1700, lambda: self.key(72, 100, hold=0.04))
+            p = self.current_pattern()
+            self.command(Cmd.SEQUENCER_RUN, run=0)
+            played = self.notes_in(samples or [])
+            gaps = [b[0] - a[0] for a, b in zip(played, played[1:])]
+            recorded = [s for s in (p["steps"][:4] if p else []) if s["on"]]
+            self.check("live recording: the key goes into one step",
+                       len(recorded) == 1 and recorded[0]["note"] == 72, str(recorded))
+            # The key sounds at once; the step then repeats every bar. Quantized to
+            # the nearest step, the first repeat is 437.5-562.5 ms later, never a
+            # double note right after the key.
+            self.check("live recording: plays back once a bar, no double note",
+                       [n for _, n in played] == [72] * len(played) and len(gaps) >= 2
+                       and 437.0 <= gaps[0] <= 563.0
+                       and all(abs(g - 500.0) < 1.6 for g in gaps[1:]),
+                       f"notes {[n for _, n in played]}, gaps {[round(g, 1) for g in gaps]}")
         finally:
             self.default_patch()
 
@@ -1088,7 +1174,6 @@ def main() -> int:
             tester.sd_card()
             tester.sequencer_timing()
             tester.crusher_sound()
-
             tester.presets()
         tester.dac()
     finally:

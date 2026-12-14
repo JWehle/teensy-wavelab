@@ -119,6 +119,8 @@ void sendTelemetry() {
   body.sequencerStep = sequencerStep();
   body.arpNote = arpNote();
   body.updateStartFrame = latencyProbe.startFrame();
+  body.sequencerRecord = sequencerRecordState();
+  body.recordCursor = sequencerRecordCursor();
   protocol::sendBody(protocol::Event::Telemetry, body);
   micPeak = 0.0f;
   analogInputPeak = 0.0f;
@@ -212,7 +214,6 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
     }
 
     case Command::SetTempo: {
-
       protocol::TempoWire request;
       if (!readBody(body, length, request) || !sequencerSetTempo(tempoFromWire(request))) {
         return Status::BadRequest;
@@ -234,6 +235,16 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       protocol::SequencerWire request;
       if (!readBody(body, length, request) ||
           !sequencerSetPattern(patternFromWire(request))) {
+        return Status::BadRequest;
+      }
+      sendSettings();
+      return Status::Ok;
+    }
+
+    case Command::SequencerRecord: {
+      protocol::SequencerRecordBody request;
+      if (!readBody(body, length, request) || request.action > 3 ||
+          !sequencerRecord(static_cast<RecordAction>(request.action))) {
         return Status::BadRequest;
       }
       sendSettings();
@@ -441,6 +452,13 @@ void loop() {
         static_cast<uint16_t>(min(latency.totalUs, 65535UL)),
         static_cast<uint16_t>(min(latency.waitUs, 65535UL))};
     protocol::sendBody(protocol::Event::NoteLatency, body);
+  }
+  // Recorded notes reach the host's pattern grid. Sent after the notes are
+  // handled, at most every 50 ms, so recording never delays a key.
+  static uint32_t recordedSentAt = 0;
+  if (millis() - recordedSentAt >= 50 && sequencerTakeRecorded()) {
+    recordedSentAt = millis();
+    sendSettings();
   }
   loopMaxUs = max(loopMaxUs, micros() - startedAt);
   ++loopPasses;

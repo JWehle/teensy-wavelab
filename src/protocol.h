@@ -9,7 +9,7 @@
 
 namespace protocol {
 
-constexpr uint32_t VERSION = 12;
+constexpr uint32_t VERSION = 13;
 
 // Recording file names (no folder), NUL-padded.
 constexpr size_t NAME_LENGTH = 40;
@@ -40,6 +40,7 @@ enum class Command : uint8_t {
   StopAudio = 0x23,
   ListRecordings = 0x24,
   DeleteRecording = 0x25,
+  SequencerRecord = 0x26,
   DacTest = 0x30,
   LoopbackTest = 0x31,
   // 0x32 was AnalogTest (removed in version 5)
@@ -200,6 +201,9 @@ struct __attribute__((packed)) SequencerWire {
 struct __attribute__((packed)) SequencerRunBody {
   uint8_t run;
 };
+struct __attribute__((packed)) SequencerRecordBody {
+  uint8_t action;  // 0 stop, 1 start, 2 rest, 3 back
+};
 struct __attribute__((packed)) NoteOnBody {
   uint8_t note;
   uint8_t velocity;
@@ -258,7 +262,6 @@ struct __attribute__((packed)) SettingsBody {
   CrusherWire crusher;
 };
 
-
 struct __attribute__((packed)) AckBody {
   uint8_t command;
   uint8_t status;
@@ -295,6 +298,8 @@ struct __attribute__((packed)) TelemetryBody {
   uint8_t sequencerStep;   // the step playing, 0..15; 0xFF when stopped
   uint8_t arpNote;         // the arpeggiator's note; 0xFF when it isn't playing
   uint8_t updateStartFrame;  // frame of the DAC's half-buffer where audio updates start
+  uint8_t sequencerRecord;   // 0 off, 1 step recording, 2 live recording
+  uint8_t recordCursor;      // step recording: the step the next key fills, 0..16
 };
 
 // Sent for each audio update that starts a note (notes struck together share

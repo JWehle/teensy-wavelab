@@ -1,4 +1,4 @@
-# Teensy Synth Lab USB protocol (version 12)
+# Teensy Synth Lab USB protocol (version 13)
 
 The board and the host exchange binary packets over the Teensy's USB serial
 port. The baud rate is ignored. The definitions live in `src/protocol.h`
@@ -57,6 +57,7 @@ result, then the `Ack`.
 | 0x23 | StopAudio | — | Stops recording (keeping the file), playback, test sounds, the sequencer and arpeggiator, and all notes |
 | 0x24 | ListRecordings | — | Sends a `RecordingEntry` per `.wav` in `/recordings`, then `RecordingListEnd`. The `Ack` comes first: the board sends one entry per main-loop pass, so a long list never holds up MIDI |
 | 0x25 | DeleteRecording | `name:char[40]` | Deletes a file from `/recordings`. `Busy` if it is recording, playing, or downloading |
+| 0x26 | SequencerRecord | `action:u8` | Records keys into the sequencer's pattern. 0 stop, 1 start, 2 rest, 3 back. While recording, keys sound directly (not through the arpeggiator or key transpose) and are written. Sequencer stopped (step recording): each key fills the next step from step 1, and the pattern's length becomes the steps recorded; rest leaves a step silent, back takes the last one off; the 16th step ends it. Sequencer running (live recording): each key goes into the nearest step, and if that is the next step it stays quiet once (the key is already sounding); rest silences the nearest step; stopping the sequencer ends it. `StopAudio` also ends it. `BadRequest` for rest or back while not recording, or back while live. Sends `Settings`, and again (at most every 50 ms) as keys are recorded |
 | 0x30 | DacTest | — | ~2.7 s. Sends `DacTestResult` |
 | 0x31 | LoopbackTest | — | ~0.6 s; needs a jumper from pin 7 to pin 8 with the mic removed. Sends `LoopbackResult` |
 | 0x33 | MidiProbe | — | 8 s. Sends `MidiProbeResult` |
@@ -73,7 +74,7 @@ result, then the `Ack`.
 | 0x81 | Pong | `protocol_version:u32 uptime_ms:u32 power_sensor_found:u8 sample_rate:u32 sd_card_present:u8 voice_count:u8` |
 | 0x82 | Settings | `attack_ms:f32 release_ms:f32`, 3 × `ModSection` (carrier, FM, AM), 3 × `recording_name:char[40]` (loaded per column; empty = none), 3 × `recording_samples:u32`, `bend_range:u8 midi_channel:u8 decay_ms:f32 sustain:f32`, `Filter`, `Master`, `Tempo`, `Arp`, `Sequencer`, `Crusher`: 402 bytes. Fields are only ever added at the end (see Presets) |
 | 0x83 | Ack | `command:u8 status:u8`. Status: 0 ok, 1 busy, 2 (retired), 3 bad request, 4 failed, 5 unknown command, 6 no SD card, 7 file not found |
-| 0x84 | Telemetry | `uptime_ms:u32 power_valid:u8 bus_volts:f32 current_ma:f32 audio_cpu:f32 audio_cpu_max:f32 audio_memory:u16 audio_memory_max:u16 audio_mode:u8 recorded_samples:u32 playback_position:u32 target_samples:u32 mic_peak:f32 mic_rms:f32 voices_sounding:u8 voices_held:u8 analog_peak:f32 pitch_bend:i16 mod_wheel:u8 sustain:u8 loop_max_us:u32 loop_avg_us:u16` (62 bytes). `audio_mode`: 0 idle, 1 recording, 2 playing, 3 test sound. `target_samples` is the recording length limit (0 = until stopped) or the playing file's length. `mic_peak` and `analog_peak` (A0 input) are the highest peaks since the previous packet; the voice fields are bitmasks (`voices_held` includes notes the sustain pedal holds). `pitch_bend` is −8192..8191, `mod_wheel` 0–127, `sustain` 1 while the pedal is down. `loop_max_us` is the longest pass of the firmware's main loop since the previous packet: how long a MIDI message can wait before it is handled; `loop_avg_us` is the average pass. Then `bus_peak:f32 output_peak:f32 limiter_db:f32 late_updates:u16 update_max_us:u16` (78 bytes in all): the synth's peak before and after the limiter (1 = full scale; `bus_peak` can exceed 1), the limiter's largest gain reduction, the audio updates that missed the DAC's deadline, and the longest time from an update's start to queuing its block (see Audio deadline below). Then `sequencer_step:u8 arp_note:u8 update_start_frame:u8` (81 bytes in all): the step playing (0–15, 0xFF when stopped), the arpeggiator's sounding note (0xFF when none), and the frame of the DAC's 32-frame half-buffer at which audio updates start (17; see Audio deadline) |
+| 0x84 | Telemetry | `uptime_ms:u32 power_valid:u8 bus_volts:f32 current_ma:f32 audio_cpu:f32 audio_cpu_max:f32 audio_memory:u16 audio_memory_max:u16 audio_mode:u8 recorded_samples:u32 playback_position:u32 target_samples:u32 mic_peak:f32 mic_rms:f32 voices_sounding:u8 voices_held:u8 analog_peak:f32 pitch_bend:i16 mod_wheel:u8 sustain:u8 loop_max_us:u32 loop_avg_us:u16` (62 bytes). `audio_mode`: 0 idle, 1 recording, 2 playing, 3 test sound. `target_samples` is the recording length limit (0 = until stopped) or the playing file's length. `mic_peak` and `analog_peak` (A0 input) are the highest peaks since the previous packet; the voice fields are bitmasks (`voices_held` includes notes the sustain pedal holds). `pitch_bend` is −8192..8191, `mod_wheel` 0–127, `sustain` 1 while the pedal is down. `loop_max_us` is the longest pass of the firmware's main loop since the previous packet: how long a MIDI message can wait before it is handled; `loop_avg_us` is the average pass. Then `bus_peak:f32 output_peak:f32 limiter_db:f32 late_updates:u16 update_max_us:u16` (78 bytes in all): the synth's peak before and after the limiter (1 = full scale; `bus_peak` can exceed 1), the limiter's largest gain reduction, the audio updates that missed the DAC's deadline, and the longest time from an update's start to queuing its block (see Audio deadline below). Then `sequencer_step:u8 arp_note:u8 update_start_frame:u8 sequencer_record:u8 record_cursor:u8` (83 bytes in all): the step playing (0–15, 0xFF when stopped), the arpeggiator's sounding note (0xFF when none), the frame of the DAC's 32-frame half-buffer at which audio updates start (17; see Audio deadline), the sequencer's recording (0 off, 1 step, 2 live), and in step recording the step the next key fills (0–16) |
 | 0x85 | MidiMessage | `status:u8 data1:u8 data2:u8`: every channel message from the DIN input or `MidiInject`, on any channel (`data2` is 0 for 1-byte messages) |
 | 0x86 | RecordingDone | `result:u8 samples:u32 peak:u16 rms:f32 minimum:i16 maximum:i16 dropped_blocks:u32 name:char[40]`. Result: 0 length reached, 1 stopped, 2 no mic data (file deleted), 3 card error (file kept up to the error). `dropped_blocks` counts audio blocks (64 samples) lost because the card fell 1.5 s behind |
 | 0x87 | PlaybackStarted | `gain:f32 samples:u32 name:char[40]` |
@@ -196,11 +197,10 @@ levels, and mixed with the clean sound.
 | Field | Type | Meaning |
 |---|---|---|
 | on | u8 | Off by default |
-| bits | f32 | 1â€“16 (default 8): steps of 2^âˆ’(bitsâˆ’1) of full scale. Fractional values sweep smoothly. 0 is a step, so silence stays silent |
-| rate_hz | f32 | 1000â€“44100 (default 11025): a new sample is taken at this rate and held in between; 44100 = no reduction. Fractional ratios give the occasional longer or shorter hold. A held sample can hold a note's start back by up to one hold (1 ms at 1 kHz) |
-| drive | f32 | 0â€“1: 0 to +24 dB before crushing (default 0) |
-| mix | f32 | 0â€“1: 0 the clean sound, 1 (default) only the crushed one |
-
+| bits | f32 | 1–16 (default 8): steps of 2^−(bits−1) of full scale. Fractional values sweep smoothly. 0 is a step, so silence stays silent |
+| rate_hz | f32 | 1000–44100 (default 11025): a new sample is taken at this rate and held in between; 44100 = no reduction. Fractional ratios give the occasional longer or shorter hold. A held sample can hold a note's start back by up to one hold (1 ms at 1 kHz) |
+| drive | f32 | 0–1: 0 to +24 dB before crushing (default 0) |
+| mix | f32 | 0–1: 0 the clean sound, 1 (default) only the crushed one |
 
 ## Tempo (8 bytes)
 

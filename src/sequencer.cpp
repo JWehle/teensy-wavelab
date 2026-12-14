@@ -111,10 +111,18 @@ struct SequencerState {
   bool running = false;
   uint8_t next = 0;        // the step index to play next
   uint8_t current = NONE;  // the step index playing
+  uint32_t currentAt = 0;  // when the current step was due
+  bool skipNext = false;   // the next step was just recorded and is already sounding
   int8_t transpose = 0;
   Clock clock;
   Gate gate;
 } seq;
+
+struct RecordState {
+  bool on = false;
+  uint8_t cursor = 0;    // step recording: the step the next key fills
+  bool changed = false;  // the pattern changed since sequencerTakeRecorded()
+} rec;
 
 // The arpeggio: each held key in each octave, with its key's velocity.
 struct Entry {
@@ -321,11 +329,58 @@ void seqPlayStep(uint32_t now) {
   seq.next = (seq.next + 1) % pattern.length;
   const SequencerStep &step = pattern.steps[seq.current];
   seq.gate.end();
-  if (step.on) {
+  const bool skip = seq.skipNext;
+  seq.skipNext = false;
+  if (step.on && !skip) {
     const int note = constrain(step.note + seq.transpose, 0, 127);
     seq.gate.start(static_cast<uint8_t>(note), step.velocity, now, pattern.gate,
                    seq.clock.stepUs);
   }
+}
+
+void recordChanged() {
+  rec.changed = true;
+  ++changeCount;
+}
+
+// Step recording: fills the step at the cursor and moves on. The pattern
+// becomes the steps recorded so far; a full pattern ends the recording.
+void recordStep(const SequencerStep &step) {
+  pattern.steps[rec.cursor] = step;
+  ++rec.cursor;
+  pattern.length = rec.cursor;
+  recordChanged();
+  if (rec.cursor >= protocol::SEQUENCER_STEPS) {
+    rec.on = false;
+  }
+}
+
+// Live recording: the step nearest to now, the one playing or the next one.
+// A key pressed just before a step lands on it, and that step then stays
+// quiet once: the key is already sounding.
+uint8_t nearestStep(uint32_t now, bool &isNext) {
+  if (seq.current == NONE) {
+    isNext = true;
+    return seq.next;
+  }
+  const uint32_t sinceCurrent = now - seq.currentAt;
+  const uint32_t untilNext = seq.clock.next() - now;
+  isNext = static_cast<int32_t>(untilNext) >= 0 && untilNext < sinceCurrent;
+  return isNext ? seq.next : seq.current;
+}
+
+void recordNote(uint8_t note, uint8_t velocity) {
+  if (!seq.running) {
+    recordStep({true, note, velocity});
+    return;
+  }
+  bool isNext;
+  const uint8_t index = nearestStep(micros(), isNext);
+  pattern.steps[index] = {true, note, velocity};
+  if (isNext) {
+    seq.skipNext = true;
+  }
+  recordChanged();
 }
 
 bool inRange(float value, float low, float high) {
@@ -335,7 +390,12 @@ bool inRange(float value, float low, float high) {
 }  // namespace
 
 void playNoteOn(uint8_t note, uint8_t velocity) {
-  if (seq.running && pattern.keyTranspose) {
+  if (rec.on) {
+    // Recording: the key plays as it is, and goes into the pattern.
+    routes[note] = Route::Direct;
+    synthNoteOn(note, velocity);
+    recordNote(note, velocity);
+  } else if (seq.running && pattern.keyTranspose) {
     seq.transpose = static_cast<int8_t>(note - 60);  // heard from the next step
     routes[note] = Route::Transpose;
   } else if (arpSettings.enabled) {
@@ -374,6 +434,7 @@ void playSustain(bool down) {
 
 void playAllNotesOff() {
   seq.running = false;
+  rec.on = false;
   seq.gate.end();
   arpClear();
   memset(routes, 0, sizeof(routes));
@@ -386,6 +447,7 @@ void sequencerService() {
   seq.gate.service(now);
   arp.gate.service(now);
   if (seq.running && due(seq.clock.next(), now)) {
+    seq.currentAt = seq.clock.next();
     seqPlayStep(now);
     seq.clock.advance(now);
   }
@@ -401,14 +463,74 @@ void sequencerRun(bool run) {
   }
   seq.gate.end();
   seq.running = run;
+  if (!run) {
+    rec.on = false;  // stopping ends a live recording
+  }
   if (run) {
     seq.transpose = 0;
     seq.next = 0;
+    seq.current = NONE;
+    seq.skipNext = false;
     seq.clock.origin = micros();
     seq.clock.count = 0;
     seq.clock.stepUs = stepUsFor(pattern.division);
     sequencerService();  // the first step plays now
   }
+}
+
+bool sequencerRecord(RecordAction action) {
+  switch (action) {
+    case RecordAction::Stop:
+      rec.on = false;
+      return true;
+    case RecordAction::Start:
+      rec.on = true;
+      rec.cursor = 0;  // step recording starts a new pattern from step 1
+      return true;
+    case RecordAction::Rest:
+      if (!rec.on) {
+        return false;
+      }
+      if (seq.running) {
+        // Live: silences the nearest step.
+        bool isNext;
+        pattern.steps[nearestStep(micros(), isNext)].on = false;
+        recordChanged();
+      } else {
+        const SequencerStep &previous = pattern.steps[rec.cursor > 0 ? rec.cursor - 1 : 0];
+        recordStep({false, previous.note, previous.velocity});
+      }
+      return true;
+    case RecordAction::Back:
+      if (!rec.on || seq.running) {
+        return false;
+      }
+      if (rec.cursor > 0) {
+        --rec.cursor;
+        pattern.length = rec.cursor > 0 ? rec.cursor : 1;
+
+        if (rec.cursor == 0) {
+          pattern.steps[0].on = false;
+        }
+        recordChanged();
+      }
+      return true;
+  }
+  return false;
+}
+
+uint8_t sequencerRecordState() {
+  return rec.on ? (seq.running ? 2 : 1) : 0;
+}
+
+uint8_t sequencerRecordCursor() {
+  return rec.cursor;
+}
+
+bool sequencerTakeRecorded() {
+  const bool changed = rec.changed;
+  rec.changed = false;
+  return changed;
 }
 
 uint8_t sequencerStep() {
@@ -468,6 +590,10 @@ bool sequencerSetPattern(const SequencerSettings &p) {
   pattern = p;
   seq.clock.retime(stepUsFor(p.division), seqNext);
   seq.next %= p.length;
+  if (seq.current != NONE && seq.current >= p.length) {
+    seq.current = NONE;
+  }
+  rec.cursor = min(rec.cursor, p.length);
   ++changeCount;
   return true;
 }
