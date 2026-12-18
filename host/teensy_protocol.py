@@ -25,9 +25,12 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import serial
 from serial.tools import list_ports
 
-PROTOCOL_VERSION = 13
+PROTOCOL_VERSION = 14
 NAME_LENGTH = 40  # recording file and preset names, NUL-padded
 TEENSY_USB_VID = 0x16C0
+THROUGHPUT_MAX_RAW_CHUNK = 16384  # USB throughput test limits (src/protocol.h)
+THROUGHPUT_MAX_FRAMED_CHUNK = 2048
+THROUGHPUT_MAX_TOTAL = 256 * 1024 * 1024
 
 
 # ---------------------------------------------------------------- COBS -----
@@ -102,6 +105,7 @@ class Cmd(IntEnum):
     LOOPBACK_TEST = 0x31
     MIDI_PROBE = 0x33
     MIDI_RAW = 0x34
+    USB_THROUGHPUT = 0x35
     SAVE_PRESET = 0x40
     LOAD_PRESET = 0x41
     LIST_PRESETS = 0x42
@@ -129,6 +133,9 @@ class Evt(IntEnum):
     MIDI_PROBE_RESULT = 0x93
     MIDI_RAW_DATA = 0x94
     MIDI_RAW_END = 0x95
+    THROUGHPUT_START = 0x96
+    THROUGHPUT_DATA = 0x97
+    THROUGHPUT_END = 0x98
     PRESET_ENTRY = 0xA0
     PRESET_LIST_END = 0xA1
     NOTE_LATENCY = 0xA2
@@ -314,6 +321,7 @@ COMMAND_FORMATS: Dict[Cmd, Tuple[str, Tuple[str, ...]]] = {
     Cmd.DOWNLOAD_FILE: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.DELETE_RECORDING: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.SEQUENCER_RECORD: ("<B", ("action",)),
+    Cmd.USB_THROUGHPUT: ("<IHB", ("total_bytes", "chunk_bytes", "mode")),
     Cmd.SAVE_PRESET: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.LOAD_PRESET: (f"<{NAME_LENGTH}s", ("name",)),
     Cmd.DELETE_PRESET: (f"<{NAME_LENGTH}s", ("name",)),
@@ -357,6 +365,9 @@ EVENT_FORMATS: Dict[Evt, Tuple[str, Tuple[str, ...]]] = {
     Evt.PRESET_ENTRY: (f"<{NAME_LENGTH}s", ("name",)),
     Evt.PRESET_LIST_END: ("<IB", ("count", "card_present")),
     Evt.NOTE_LATENCY: ("<HH", ("total_us", "wait_us")),
+    Evt.THROUGHPUT_START: ("<IHB", ("total_bytes", "chunk_bytes", "mode")),
+    Evt.THROUGHPUT_END: ("<IIIII", ("bytes_sent", "elapsed_us", "write_calls",
+                                     "max_write_us", "short_writes")),
 }
 
 
@@ -483,6 +494,7 @@ class TeensyLink:
         self.queue: "queue.Queue[Event]" = queue.Queue()
         self._running = True
         self._write_lock = threading.Lock()
+        self._capture: Optional[ThroughputCapture] = None
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -528,22 +540,158 @@ class TeensyLink:
         buffer = bytearray()
         while self._running:
             try:
-                data = self.serial.read(4096)
+                # Everything waiting at once, or else the next byte as soon as
+                # it comes (a bigger read would wait out the timeout for it).
+                waiting = self.serial.in_waiting
+                data = self.serial.read(min(1 << 20, waiting) if waiting else 1)
             except (serial.SerialException, OSError):
                 self.queue.put(Event(Evt.LOG, {}, b"connection lost"))
                 return
-            for byte in data:
-                if byte != 0:
-                    buffer.append(byte)
+            capture = self._capture
+            if capture is not None and capture.raw_left and not data \
+                    and time.perf_counter() - capture.last_at > 2.0:
+                capture.stalled = True  # bytes went missing: give up and resync
+                capture.raw_left = 0
+            index, length = 0, len(data)
+            while index < length:
+                capture = self._capture
+                if capture is not None and capture.raw_left:
+                    take = min(capture.raw_left, length - index)
+                    capture.take_raw(data[index:index + take])
+                    index += take
                     continue
+                end = data.find(0, index)
+                if end < 0:
+                    buffer += data[index:]
+                    break
+                buffer += data[index:end]
+                index = end + 1
                 if buffer:
-                    try:
-                        event = decode_event(cobs_decode(bytes(buffer)))
-                    except ValueError:
-                        event = None
-                    if event is not None:
-                        self.queue.put(event)
-                buffer.clear()
+                    self._dispatch(bytes(buffer))
+                    buffer.clear()
+
+    def _dispatch(self, frame: bytes) -> None:
+        try:
+            event = decode_event(cobs_decode(frame))
+        except ValueError:
+            event = None
+        if event is None:
+            if self._capture is not None:
+                self._capture.broken_frames += 1  # bytes went missing in between
+            return
+        if event.type == Evt.THROUGHPUT_START:
+            self._capture = ThroughputCapture(event.fields)
+            return
+        capture = self._capture
+        if capture is not None:
+            if event.type == Evt.THROUGHPUT_DATA:
+                capture.take_frame(event.raw)
+                return  # counted here: the GUI never sees thousands of these
+            if event.type == Evt.THROUGHPUT_END:
+                event.fields.update(capture.result())
+                self._capture = None
+        self.queue.put(event)
+
+
+# The junk the board sends: 1, 2 .. 255 over and over.
+_PATTERN = bytes(range(1, 256)) * 258  # 65790 bytes
+
+
+class ThroughputCapture:
+    """Counts and checks the data of one USB throughput test, in the reader thread."""
+
+    def __init__(self, request: Dict[str, Any]):
+        self.mode = request["mode"]
+        self.raw_left = request["total_bytes"] if self.mode == 0 else 0
+        self.received = 0
+        self.frames = 0
+        self.bad_bytes = 0
+        self.broken_frames = 0
+        self.stalled = False
+        self.started_at = self.last_at = time.perf_counter()
+
+    def _check(self, data: bytes, offset: int) -> None:
+        view = memoryview(data)
+        for at in range(0, len(view), 65535):
+            piece = view[at:at + 65535]
+            start = (offset + at) % 255
+            if piece != _PATTERN[start:start + len(piece)]:
+                expected = _PATTERN[start:start + len(piece)]
+                self.bad_bytes += sum(1 for a, b in zip(piece, expected) if a != b)
+
+    def take_raw(self, data: bytes) -> None:
+        self._check(data, self.received)
+        self.received += len(data)
+        self.raw_left -= len(data)
+        self.last_at = time.perf_counter()
+
+    def take_frame(self, payload: bytes) -> None:
+        self._check(payload, 0)
+        self.received += len(payload)
+        self.frames += 1
+        self.last_at = time.perf_counter()
+
+    def result(self) -> Dict[str, Any]:
+        seconds = max(1e-9, self.last_at - self.started_at)
+        return {"host_bytes": self.received, "host_seconds": seconds,
+                "host_frames": self.frames, "bad_bytes": self.bad_bytes,
+                "broken_frames": self.broken_frames,
+                "stalled": self.stalled}
+
+
+USB_HIGH_SPEED_BITS = 480_000_000  # USB 2.0 High Speed signalling rate
+
+
+@dataclass
+class ThroughputResult:
+    mode: int
+    chunk_bytes: int
+    total_bytes: int
+    fields: Dict[str, Any]
+
+    @property
+    def mb_per_s(self) -> float:
+        """Megabytes (10^6 bytes) per second, as the PC received them."""
+        return self.fields["host_bytes"] / self.fields["host_seconds"] / 1e6
+
+    @property
+    def board_mb_per_s(self) -> float:
+        return self.fields["bytes_sent"] / max(1, self.fields["elapsed_us"])
+
+    @property
+    def intact(self) -> bool:
+        f = self.fields
+        return (f["host_bytes"] == f["bytes_sent"] == self.total_bytes
+                and f["bad_bytes"] == 0 and f["short_writes"] == 0 and f["broken_frames"] == 0
+                and not f["stalled"])
+
+    def line(self) -> str:
+        mode = "raw   " if self.mode == 0 else "framed"
+        mbit = self.mb_per_s * 8
+        return (f"{mode} {self.chunk_bytes:6d} B writes  {self.total_bytes / 1e6:7.1f} MB  "
+                f"{self.mb_per_s:6.2f} MB/s = {mbit:6.1f} Mbit/s "
+                f"({mbit * 1e6 / USB_HIGH_SPEED_BITS:5.1%} of 480)  "
+                f"board {self.board_mb_per_s:6.2f} MB/s, longest write "
+                f"{self.fields['max_write_us'] / 1000:.1f} ms  "
+                f"{'data intact' if self.intact else 'DATA ERRORS'}")
+
+
+def run_throughput(link: "TeensyLink", total_bytes: int, chunk_bytes: int, mode: int,
+                   timeout: float = 120.0) -> ThroughputResult:
+    """Runs one test and waits for its result (for scripts; the GUI is event driven)."""
+    link.send(Cmd.USB_THROUGHPUT, total_bytes=total_bytes, chunk_bytes=chunk_bytes, mode=mode)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            event = link.queue.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        if event.type == Evt.ACK and event["command"] == Cmd.USB_THROUGHPUT \
+                and event["status"] != Status.OK:
+            raise RuntimeError(f"board refused the test: {Status(event['status']).name}")
+        if event.type == Evt.THROUGHPUT_END:
+            return ThroughputResult(mode, chunk_bytes, total_bytes, event.fields)
+    raise TimeoutError("no throughput result")
 
 
 # ------------------------------------------------- test interpretation -----

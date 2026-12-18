@@ -57,13 +57,14 @@ size_t cobsDecode(const uint8_t *input, size_t length, uint8_t *output) {
 uint8_t incoming[MAX_INCOMING];
 size_t incomingLength = 0;
 bool incomingOverflow = false;
+bool eventsHeld = false;
 
 }  // namespace
 
-void send(Event type, const void *body, size_t length) {
+size_t send(Event type, const void *body, size_t length) {
   // With no host listening (DTR low), skip rather than stall on USB timeouts.
-  if (!Serial.dtr() || length + 1 > MAX_PACKET) {
-    return;
+  if (eventsHeld || !Serial.dtr() || length + 1 > MAX_PACKET) {
+    return 0;
   }
   static uint8_t packet[MAX_PACKET];
   static uint8_t encoded[MAX_ENCODED + 1];
@@ -73,12 +74,16 @@ void send(Event type, const void *body, size_t length) {
   }
   const size_t encodedLength = cobsEncode(packet, length + 1, encoded);
   encoded[encodedLength] = 0;
-  Serial.write(encoded, encodedLength + 1);
+  return Serial.write(encoded, encodedLength + 1);
 }
 
 void sendAck(Command command, Status status) {
   const AckBody body = {static_cast<uint8_t>(command), static_cast<uint8_t>(status)};
   sendBody(Event::Ack, body);
+}
+
+void holdEvents(bool hold) {
+  eventsHeld = hold;
 }
 
 void sendLog(const char *text) {

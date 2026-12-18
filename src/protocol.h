@@ -9,7 +9,7 @@
 
 namespace protocol {
 
-constexpr uint32_t VERSION = 13;
+constexpr uint32_t VERSION = 14;
 
 // Recording file names (no folder), NUL-padded.
 constexpr size_t NAME_LENGTH = 40;
@@ -46,6 +46,7 @@ enum class Command : uint8_t {
   // 0x32 was AnalogTest (removed in version 5)
   MidiProbe = 0x33,
   MidiRaw = 0x34,
+  UsbThroughput = 0x35,
   SavePreset = 0x40,
   LoadPreset = 0x41,
   ListPresets = 0x42,
@@ -74,6 +75,9 @@ enum class Event : uint8_t {
   MidiProbeResult = 0x93,
   MidiRawData = 0x94,
   MidiRawEnd = 0x95,
+  ThroughputStart = 0x96,
+  ThroughputData = 0x97,
+  ThroughputEnd = 0x98,
   PresetEntry = 0xA0,
   PresetListEnd = 0xA1,
   NoteLatency = 0xA2,
@@ -417,9 +421,33 @@ struct __attribute__((packed)) MidiRawEndBody {
   uint32_t count;
 };
 
+// USB throughput test: the board sends totalBytes of junk as fast as it can.
+// Mode 0 (raw): after ThroughputStart come exactly totalBytes bare bytes
+// 1, 2 .. 255, 1, 2 .. (never 0, so they can't end a packet), written
+// chunkBytes at a time, and no other event until ThroughputEnd.
+// Mode 1 (framed): ThroughputData packets of chunkBytes each, every one
+// holding 1, 2 .. 255, 1, 2 ..; other events may come in between.
+constexpr uint16_t THROUGHPUT_MAX_RAW_CHUNK = 16384;
+constexpr uint16_t THROUGHPUT_MAX_FRAMED_CHUNK = 2048;
+constexpr uint32_t THROUGHPUT_MAX_TOTAL = 256UL * 1024 * 1024;
+struct __attribute__((packed)) UsbThroughputBody {
+  uint32_t totalBytes;
+  uint16_t chunkBytes;
+  uint8_t mode;  // 0 raw, 1 framed
+};
+// ThroughputStart echoes the UsbThroughputBody.
+struct __attribute__((packed)) ThroughputEndBody {
+  uint32_t bytesSent;   // payload bytes; less than asked if the host went away
+  uint32_t elapsedUs;   // first write to the last byte handed to the USB stack
+  uint32_t writeCalls;
+  uint32_t maxWriteUs;  // longest single write: how long USB made the board wait
+  uint32_t shortWrites; // writes USB accepted only part of (data lost on the board)
+};
+
 // ----- Sending -----
 
-void send(Event type, const void *body = nullptr, size_t length = 0);
+// Returns the bytes USB accepted: the encoded length + 1, or less if dropped.
+size_t send(Event type, const void *body = nullptr, size_t length = 0);
 
 template <typename T>
 void sendBody(Event type, const T &body) {
@@ -428,6 +456,9 @@ void sendBody(Event type, const T &body) {
 
 void sendAck(Command command, Status status);
 void sendLog(const char *text);
+
+// While held, events are dropped (the raw throughput test owns the stream).
+void holdEvents(bool hold);
 
 // ----- Receiving -----
 

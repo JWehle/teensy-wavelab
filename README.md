@@ -27,6 +27,7 @@ protocol.
 | `src/power.*` | INA226 driver |
 | `src/presets.*` | Named presets and the automatic settings save on the SD card |
 | `src/diagnostics.*` | Test sounds and hardware self-tests |
+| `src/usb_throughput.*` | USB speed test: streams junk to the PC as fast as USB takes it |
 | `host/teensy_protocol.py` | Python side of the protocol and the self-test PASS/FAIL rules |
 | `host/teensy_gui.py` | PyQt5 control panel |
 | `host/modulation.py` | The GUI's Carrier/FM/AM table and output preview |
@@ -330,6 +331,7 @@ connects automatically when it finds one Teensy.
 | Latency | Live key-to-ears delay estimate, plus the audio update deadline (worst recent update time, late updates), with a stage-by-stage breakdown (the firmware part measured on every note), a per-note history plot, and a speaker-distance setting; the total also shows in the status bar on every tab |
 | Power | Live INA226 bus voltage, current, and power; 30 s history plots; CSV export |
 | Diagnostics | DAC current test, digital loopback, MIDI timing probe, MIDI raw bytes, each with a PASS/FAIL verdict |
+| USB speed | Measures how fast the board can push data to the PC: raw byte streams and the app's own packets, at several write sizes, with every byte checked. Shows MB/s, Mbit/s, and the share of USB 2.0's 480 Mbit/s |
 
 The serial monitor no longer shows readable text: the board speaks only the
 binary protocol in [PROTOCOL.md](PROTOCOL.md). Scripts can use

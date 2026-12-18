@@ -1,4 +1,4 @@
-# Teensy Synth Lab USB protocol (version 13)
+# Teensy Synth Lab USB protocol (version 14)
 
 The board and the host exchange binary packets over the Teensy's USB serial
 port. The baud rate is ignored. The definitions live in `src/protocol.h`
@@ -62,6 +62,7 @@ result, then the `Ack`.
 | 0x31 | LoopbackTest | — | ~0.6 s; needs a jumper from pin 7 to pin 8 with the mic removed. Sends `LoopbackResult` |
 | 0x33 | MidiProbe | — | 8 s. Sends `MidiProbeResult` |
 | 0x34 | MidiRaw | — | 8 s. Sends `MidiRawData` packets, then `MidiRawEnd` |
+| 0x35 | UsbThroughput | `total_bytes:u32 chunk_bytes:u16 mode:u8` | USB speed test: the board sends `total_bytes` (1 to 256 MiB) of junk as fast as USB takes it, `chunk_bytes` per write. After the Ack: `ThroughputStart`, the data, then `ThroughputEnd`. Mode 0 (raw, writes up to 16384 bytes): the data is exactly `total_bytes` bare bytes 1, 2 … 255, 1, 2 … (never 0x00), and no other event comes until `ThroughputEnd`. Mode 1 (framed, writes up to 2048 bytes): `ThroughputData` packets, each holding 1, 2 … 255, 1, 2 …; other events can come in between. The board writes in 2 ms slices, so MIDI keeps working (up to 2 ms late); audio is unaffected. `Busy` while a test runs |
 | 0x40 | SavePreset | `name:char[40]` | Saves the current settings as `/presets/<name>.tsp`, replacing any preset of that name. Names: 1–31 letters, digits, spaces, `-`, `_`, `(`, `)`, not starting with a space; otherwise `BadRequest`. `NoCard` without a card |
 | 0x41 | LoadPreset | `name:char[40]` | Applies a preset (see Presets below). `NotFound`; `BadRequest` if the file is damaged or from another file version; `Failed` if some values were out of range (those keep their current value). Sends `Settings` |
 | 0x42 | ListPresets | — | Sends a `PresetEntry` per preset, then `PresetListEnd` |
@@ -91,6 +92,9 @@ result, then the `Ack`.
 | 0x93 | MidiProbeResult | `edges:u32 glitches:u32 low_pulse_bits:u32[10] shortest_low_us:f32 shortest_high_us:f32 low_error_us:f32 high_error_us:f32`. `low_pulse_bits[i]` counts low pulses of i+1 bits (index 9 = longer) |
 | 0x94 | MidiRawData | Raw MIDI bytes (active sensing and clock removed) |
 | 0x95 | MidiRawEnd | `count:u32` |
+| 0x96 | ThroughputStart | `total_bytes:u32 chunk_bytes:u16 mode:u8`, echoing `UsbThroughput` |
+| 0x97 | ThroughputData | Junk payload of `chunk_bytes`: 1, 2 … 255, 1, 2 … |
+| 0x98 | ThroughputEnd | `bytes_sent:u32 elapsed_us:u32 write_calls:u32 max_write_us:u32 short_writes:u32`. `elapsed_us`: from the first write to the last byte handed to USB. `max_write_us`: the longest single write, i.e. how long USB made the board wait. `short_writes`: writes USB took only part of (data lost on the board) |
 | 0xA0 | PresetEntry | `name:char[40]`: a preset's name, without `.tsp` |
 | 0xA1 | PresetListEnd | `count:u32 card_present:u8` |
 | 0xA2 | NoteLatency | `total_us:u16 wait_us:u16`, sent for each audio update that starts a note (notes struck together share one). `total_us`: from the firmware handling the note-on to the note's first sample entering the DAC. `wait_us`: the part spent waiting for that audio update; the rest is the I2S output buffer. Measured at the start of the update from the output DMA position and block queue |

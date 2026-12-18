@@ -13,6 +13,7 @@
 #include "recorder.h"
 #include "sequencer.h"
 #include "synth.h"
+#include "usb_throughput.h"
 
 namespace {
 
@@ -408,6 +409,13 @@ protocol::Status handleCommand(protocol::Command command, const uint8_t *body,
       return runMidiProbe();
     case Command::MidiRaw:
       return runMidiRaw();
+    case Command::UsbThroughput: {
+      protocol::UsbThroughputBody request;
+      if (!readBody(body, length, request)) {
+        return Status::BadRequest;
+      }
+      return usbThroughputStart(request);
+    }
   }
   return Status::UnknownCommand;
 }
@@ -434,6 +442,7 @@ void setup() {
 void loop() {
   const uint32_t startedAt = micros();
   protocol::poll(onPacket);
+  usbThroughputService();
   midiInputService();
   sequencerService();
   synthService();

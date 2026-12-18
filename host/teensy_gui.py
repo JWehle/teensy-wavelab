@@ -1622,6 +1622,155 @@ class DiagnosticsTab(QWidget):
         self.verdict.setStyleSheet(f"color: {color}")
 
 
+class UsbSpeedTab(QWidget):
+    """Measures how fast the board can push data to the PC over USB."""
+
+    # (mode, write size, megabytes)
+    SUITE = [(0, 16384, 64), (0, 4096, 32), (0, 512, 16), (0, 64, 4),
+             (1, 2048, 32), (1, 256, 8), (1, 32, 2)]
+    MODES = ["Raw stream", "Protocol packets"]
+
+    def __init__(self, app: "MainWindow"):
+        super().__init__()
+        self.app = app
+        self.queue: Deque[Tuple[int, int, int]] = collections.deque()
+        self.current: Optional[Tuple[int, int, int]] = None
+        self.results: List[tp.ThroughputResult] = []
+        layout = QHBoxLayout(self)
+
+        left = QVBoxLayout()
+        box = QGroupBox("One test")
+        grid = QGridLayout(box)
+        self.mode = QComboBox()
+        self.mode.addItems(self.MODES)
+        self.mode.currentIndexChanged.connect(self._limit_chunk)
+        self.chunk = QSpinBox()
+        self.chunk.setRange(1, tp.THROUGHPUT_MAX_RAW_CHUNK)
+        self.chunk.setValue(16384)
+        self.chunk.setSuffix(" B")
+        self.megabytes = QSpinBox()
+        self.megabytes.setRange(1, tp.THROUGHPUT_MAX_TOTAL // 1_000_000)
+        self.megabytes.setValue(32)
+        self.megabytes.setSuffix(" MB")
+        grid.addWidget(QLabel("Data"), 0, 0)
+        grid.addWidget(self.mode, 0, 1)
+        grid.addWidget(QLabel("Write size"), 1, 0)
+        grid.addWidget(self.chunk, 1, 1)
+        grid.addWidget(QLabel("Amount"), 2, 0)
+        grid.addWidget(self.megabytes, 2, 1)
+        self.run_button = QPushButton("Run")
+        self.run_button.clicked.connect(self.run_one)
+        grid.addWidget(self.run_button, 3, 0, 1, 2)
+        left.addWidget(box)
+        self.suite_button = QPushButton("Run all test cases")
+        self.suite_button.clicked.connect(self.run_suite)
+        left.addWidget(self.suite_button)
+        text = QLabel(
+            "The board sends junk (1, 2 … 255 repeating) as fast as USB takes it, and "
+            "the PC counts and checks every byte.\n\n"
+            "Raw stream: bare bytes, the fastest the link can go.\n"
+            "Protocol packets: the same COBS packets the app uses for everything else, "
+            "so this is the speed real data (like recording downloads) can reach.\n\n"
+            "USB 2.0 High Speed signals at 480 Mbit/s = 60 MB/s; protocol overhead "
+            "leaves about 53 MB/s for bulk data at best.\n\n"
+            "MIDI keys answer up to 2 ms late while a test runs; audio is unaffected.")
+        text.setWordWrap(True)
+        text.setStyleSheet("color: #8a909b")
+        left.addWidget(text)
+        left.addStretch()
+        layout.addLayout(left, 1)
+
+        right = QVBoxLayout()
+        self.verdict = QLabel("Run a test.")
+        font = self.verdict.font()
+        font.setPointSize(16)
+        font.setBold(True)
+        self.verdict.setFont(font)
+        right.addWidget(self.verdict)
+        self.progress = QProgressBar()
+        right.addWidget(self.progress)
+        self.output = QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setFont(MONO_FONT)
+        self.output.setLineWrapMode(QPlainTextEdit.NoWrap)
+        right.addWidget(self.output, 1)
+        layout.addLayout(right, 3)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+
+    def _limit_chunk(self) -> None:
+        self.chunk.setMaximum(tp.THROUGHPUT_MAX_RAW_CHUNK if self.mode.currentIndex() == 0
+                              else tp.THROUGHPUT_MAX_FRAMED_CHUNK)
+
+    def run_one(self) -> None:
+        self._start([(self.mode.currentIndex(), self.chunk.value(), self.megabytes.value())])
+
+    def run_suite(self) -> None:
+        self._start(list(self.SUITE))
+
+    def _start(self, cases: List[Tuple[int, int, int]]) -> None:
+        if self.current is not None or self.app.link is None:
+            return
+        self.queue = collections.deque(cases)
+        self.results = []
+        self.output.clear()
+        self.run_button.setEnabled(False)
+        self.suite_button.setEnabled(False)
+        self._next()
+
+    def _next(self) -> None:
+        if not self.queue or self.app.link is None:
+            self._done()
+            return
+        self.current = self.queue.popleft()
+        mode, chunk, megabytes = self.current
+        self.verdict.setText(f"{self.MODES[mode]}, {chunk} B writes: running…")
+        self.verdict.setStyleSheet("color: #dcdfe4")
+        self.progress.setValue(0)
+        self.app.send(Cmd.USB_THROUGHPUT, total_bytes=megabytes * 1_000_000,
+                      chunk_bytes=chunk, mode=mode)
+        self.timer.start(100)
+
+    def _tick(self) -> None:
+        capture = self.app.link._capture if self.app.link else None
+        if capture is not None and self.current is not None:
+            self.progress.setValue(int(100 * capture.received / (self.current[2] * 1_000_000)))
+
+    def ack(self, command: int, status: int) -> None:
+        if command == Cmd.USB_THROUGHPUT and status != Status.OK and self.current is not None:
+            self.output.appendPlainText(f"refused by the board: {Status(status).name}")
+            self.queue.clear()
+            self._done()
+
+    def result(self, e: tp.Event) -> None:
+        if self.current is None:
+            return
+        mode, chunk, megabytes = self.current
+        result = tp.ThroughputResult(mode, chunk, megabytes * 1_000_000, e.fields)
+        self.results.append(result)
+        self.output.appendPlainText(result.line())
+        self._next()
+
+    def _done(self) -> None:
+        self.timer.stop()
+        self.current = None
+        self.run_button.setEnabled(True)
+        self.suite_button.setEnabled(True)
+        if not self.results:
+            self.verdict.setText("Not run")
+            self.verdict.setStyleSheet("color: #ff6b6b")
+            return
+        self.progress.setValue(100)
+        best = max(self.results, key=lambda r: r.mb_per_s)
+        intact = all(r.intact for r in self.results)
+        self.verdict.setText(
+            f"Best {best.mb_per_s:.1f} MB/s = {best.mb_per_s * 8:.0f} Mbit/s "
+            f"({best.mb_per_s * 8e6 / tp.USB_HIGH_SPEED_BITS:.0%} of 480)"
+            + ("" if intact else "  ·  DATA ERRORS"))
+        self.verdict.setStyleSheet(f"color: {'#4cd97b' if intact else '#ff6b6b'}")
+
+
 # -------------------------------------------------------- main window -----
 
 class MainWindow(QMainWindow):
@@ -1682,6 +1831,7 @@ class MainWindow(QMainWindow):
         self.latency_status = QLabel("")
         self.latency = LatencyTab(self)
         self.diagnostics = DiagnosticsTab(self)
+        self.usb_speed = UsbSpeedTab(self)
         self.tabs.addTab(self.synth, "Synth")
         self.tabs.addTab(self.effects, "Effects")
         self.tabs.addTab(self.sequencer, "Sequencer")
@@ -1689,6 +1839,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.latency, "Latency")
         self.tabs.addTab(self.power, "Power")
         self.tabs.addTab(self.diagnostics, "Diagnostics")
+        self.tabs.addTab(self.usb_speed, "USB speed")
         root.addWidget(self.tabs, 1)
         self.setCentralWidget(central)
 
@@ -1916,6 +2067,8 @@ class MainWindow(QMainWindow):
             self.synth.preset_entry(e.fields)
         elif kind == Evt.PRESET_LIST_END:
             self.synth.preset_list_end(e.fields)
+        elif kind == Evt.THROUGHPUT_END:
+            self.usb_speed.result(e)
         elif kind == Evt.MIDI_RAW_END:
             self.diagnostics.raw_end(e["count"])
         elif kind == Evt.LOG:
@@ -1927,6 +2080,7 @@ class MainWindow(QMainWindow):
 
     def handle_ack(self, command: int, status: int) -> None:
         self.diagnostics.finish(command, status)
+        self.usb_speed.ack(command, status)
         self.synth.preset_ack(command, status)
         if command == Cmd.LOAD_PRESET and status in (Status.FAILED, Status.BAD_REQUEST):
             return  # preset_ack explained it

@@ -1077,6 +1077,34 @@ class Tester:
             self.collect(0.1)
         self.default_patch()
 
+    def usb_throughput(self) -> None:
+        print("USB throughput")
+        for name, values in (("write size 0", (1000, 0, 0)),
+                             ("raw write over 16384 B", (100000, 16385, 0)),
+                             ("framed write over 2048 B", (100000, 2049, 1)),
+                             ("unknown mode", (1000, 64, 2)),
+                             ("nothing to send", (0, 64, 0))):
+            total, chunk, mode = values
+            events = self.command(Cmd.USB_THROUGHPUT, total_bytes=total, chunk_bytes=chunk,
+                                  mode=mode)
+            self.check(f"{name} rejected",
+                       self.status(events, Cmd.USB_THROUGHPUT) == Status.BAD_REQUEST)
+        raw = tp.run_throughput(self.link, 32_000_000, 16384, 0)
+        print(f"        {raw.line()}")
+        self.check("raw stream: every byte arrives in order", raw.intact)
+        self.check("raw stream: faster than 20 MB/s", raw.mb_per_s > 20,
+                   f"{raw.mb_per_s:.1f} MB/s")
+        framed = tp.run_throughput(self.link, 8_000_000, 2048, 1)
+        print(f"        {framed.line()}")
+        # Not a check: on Windows a packet occasionally goes missing (about one
+        # per 100 MB) although the board hands USB every byte.
+        print(f"        protocol packets lost on the way: {framed.fields['broken_frames']}")
+        self.check("protocol packets: faster than 15 MB/s", framed.mb_per_s > 15,
+                   f"{framed.mb_per_s:.1f} MB/s")
+        events = self.command(Cmd.PING, wait=1)
+        self.check("events flow again after the test",
+                   any(e.type == Evt.PONG for e in events))
+
     def presets(self) -> None:
         print("Presets")
         self.quiet()
@@ -1176,6 +1204,7 @@ def main() -> int:
             tester.crusher_sound()
             tester.presets()
         tester.dac()
+        tester.usb_throughput()
     finally:
         tester.quiet()
         if backed_up:
