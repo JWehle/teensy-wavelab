@@ -3,3 +3,7 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Manufacturer CAD files: kept on the PC only, see 3d_models/README.md
+3d_models/Teensy_4.1_Assembly.STEP
+3d_models/KCDX-5S-N_rA3.IGS
