@@ -191,5 +191,20 @@
     0
    ]
   ]
+ ],
+ "jannett_footprints:MCP4728_Module_Adafruit_4470": [
+  [
+   "${KIPRJMOD}/3d_models/MCP4728_Module_Adafruit_4470.step",
+   [
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0
+   ]
+  ]
  ]
 }
