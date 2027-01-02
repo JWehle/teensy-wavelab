@@ -191,6 +191,19 @@ def oled():
     for (x,y),s in zip(pads,('1','2','SCL','SDA')): m.text(s,x,-10.5,z,.8)
     m.save()
 oled()
+# ---------------- MCP4728 CV DAC (Adafruit 4470) ----------------
+def mcp4728():
+    m=M('MCP4728_Module_Adafruit_4470'); X=[-6.35+2.54*i for i in range(6)]; pads=[(x,y) for y in(6.35,-6.35) for x in X]
+    H=[(sx*10.16,sy*6.35) for sx in(-1,1) for sy in(-1,1)]
+    m.add(board(-12.7,-8.89,12.7,8.89,T,ZB,[(x,y,2.5) for x,y in H]+[(x,y,1) for x,y in pads],fillet=2.5),PCBBLK)
+    headers(m,pads)
+    for sx in(-1,1): m.box(sx*9.9,0,ZT,4.3,6,2.95,C(30,30,32)); m.box(sx*12.06,0,ZT+.5,.05,4.6,1.6,STEEL)
+    m.ic(0,0,ZT,10,3,3,4.9,.5,.2,leads='y',mark='4728',ts=.8)
+    m.chip(-4.6,1.5,ZT,vert=True); m.chip(-4.6,-1.5,ZT,vert=True,kind='R'); m.chip(4.6,1.5,ZT,vert=True,kind='R'); m.chip(4.6,-1.5,ZT,vert=True,kind='L')
+    for t,x in zip(('VCC','GND','SCL','SDA','LDC','RDY'),X): m.text(t,x,4.5,ZT,.9)
+    for t,x in zip(('GND','VA','VB','VC','VD','VCC'),X): m.text(t,x,-4.5,ZT,.9)
+    m.save()
+mcp4728()
 # ---------------- header pins and colours for the Teensy 4.1 (PJRC's STEP has no pins and is all grey) ----------------
 def teensy():
     m=M('Teensy_4.1_Pins_and_Colors'); e=.02
